@@ -126,7 +126,7 @@ Payments start on the first monthly payment date at or after that age. Duration 
 
 1. Coarse bracket (stepping working months until target probability is met).
 2. Bisection to locate the transition.
-3. Month-by-month verification across the statistically plausible target region, because finite-sample probabilities can dip locally.
+3. Month-by-month verification in a **narrow band** around that transition (about 12 months below the last miss, and not earlier than the latest *clear* miss). The noise margin is a 3-sigma binomial SE at the target rate — so a 99% target with 200 search sims uses ~2pp, not an ~11pp worst-case band that used to re-scan from month 0.
 4. Final detailed run with `num_simulations_main` on an independent seed stream.
 
 The selected working period is an **estimate**, not a mathematical guarantee: the independent final run can differ, especially with a small `num_simulations_search`.

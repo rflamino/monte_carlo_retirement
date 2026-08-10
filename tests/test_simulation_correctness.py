@@ -294,7 +294,7 @@ def test_bisection_finds_true_minimum():
 
 
 def test_search_verification_handles_non_monotone_probabilities():
-    """A locally isolated earlier pass is found despite a later probability dip."""
+    """A local earlier pass near the transition is found despite a short dip."""
     import pandas as pd
 
     config = _base_config(
@@ -306,12 +306,14 @@ def test_search_verification_handles_non_monotone_probabilities():
     sim = RetirementMonteCarloSimulator(config)
 
     def fake_run(working_months: int, num_simulations: int):
-        if working_months == 4:
-            success_count = 201  # 50.25% — first qualifying month
+        # Bisect lands near 24. Month 20 already clears the target, then 21–23
+        # dip below it — verification must catch 20 inside the local pad.
+        if working_months == 20:
+            success_count = 201  # 50.25%
         elif working_months >= 24:
             success_count = 213  # 53.25%
         else:
-            success_count = 199  # 49.75%, including month 12
+            success_count = 199  # 49.75%
         flags = [True] * success_count + [False] * (
             num_simulations - success_count
         )
@@ -328,8 +330,54 @@ def test_search_verification_handles_non_monotone_probabilities():
 
     sim.run_monte_carlo_simulations = fake_run  # type: ignore[method-assign]
     months, probability, _ = sim.find_minimum_working_months(verbose=False)
-    assert months == 4
+    assert months == 20
     assert probability == pytest.approx(50.25)
+
+
+def test_search_verification_skips_clear_early_misses():
+    """High targets must not re-scan from month 0 after an early clear miss."""
+    import pandas as pd
+
+    config = _base_config(
+        target_probability=99.0,
+        starting_working_months_search=0,
+        num_simulations_search=200,
+        seed=0,
+    )
+    sim = RetirementMonteCarloSimulator(config)
+    tested: list[int] = []
+
+    def fake_run(working_months: int, num_simulations: int):
+        tested.append(working_months)
+        # Step at 30 months; early probes are far below the 99% target.
+        if working_months >= 30:
+            success_count = 199  # 99.5%
+        elif working_months >= 24:
+            success_count = 188  # 94.0% — within old wide margin, clear miss now
+        else:
+            success_count = 40  # 20%
+        flags = [True] * success_count + [False] * (
+            num_simulations - success_count
+        )
+        df = pd.DataFrame(
+            {
+                "Start Balance": [100.0] * num_simulations,
+                "Final Balance": [1.0 if ok else 0.0 for ok in flags],
+                "Success": flags,
+                "First Year Gross Withdrawal": [1.0] * num_simulations,
+                "Inflation At Retirement": [1.0] * num_simulations,
+            }
+        )
+        return df, None, None, None, None, None, None
+
+    sim.run_monte_carlo_simulations = fake_run  # type: ignore[method-assign]
+    months, probability, _ = sim.find_minimum_working_months(verbose=False)
+    assert months == 30
+    assert probability == pytest.approx(99.5)
+    # Must not densely walk 1..N from the start (the old restart behaviour).
+    assert not any(1 <= m <= 12 for m in tested)
+    # Dense verify should stay near the transition, not re-open early months.
+    assert min(m for m in tested if m not in (0, 24, 48)) >= 27
 
 
 def test_income_stream_starts_at_age():

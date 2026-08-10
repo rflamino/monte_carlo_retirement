@@ -1143,9 +1143,10 @@ class RetirementMonteCarloSimulator:
         """
         Estimates the minimum working months that achieve the target probability.
 
-        Uses coarse bracketing and bisection, then verifies every month in the
-        statistically plausible transition region. The result remains a Monte Carlo
-        estimate; an independent larger final run may differ.
+        Uses coarse bracketing and bisection, then densely verifies only a narrow
+        band around the transition (local Monte Carlo dips). Distant early months
+        that are already clear misses are not re-scanned. The result remains a
+        Monte Carlo estimate; an independent larger final run may differ.
 
         Uses the search seed stream with common random numbers across candidates.
 
@@ -1290,34 +1291,54 @@ class RetirementMonteCarloSimulator:
             else:
                 lo = mid
 
-        # Monte Carlo estimates can be locally non-monotone. Verify every month
-        # starting one tested point before the first statistically plausible target
-        # region (a conservative three-sigma worst-case binomial margin).
+        # Monte Carlo estimates can dip locally near the transition. Densely verify
+        # only that band — not the whole path from T=0.
+        #
+        # Margin uses a 3-sigma binomial SE at the *target* rate (not worst-case
+        # p=0.5). At 99% with 200 sims that is ~2pp; the old p=0.5 formula was ~11pp
+        # and often restarted verification from month 0.
+        local_dip_pad_months = 12
+        p_tgt = min(0.99, max(0.01, target_probability_pct / 100.0))
         uncertainty_margin_pct = min(
             100.0,
-            150.0 / math.sqrt(sim_count),
+            300.0
+            * math.sqrt(p_tgt * (1.0 - p_tgt))
+            / math.sqrt(max(sim_count, 1)),
         )
-        tested_before_best = sorted(
-            month for month in probability_cache if month <= best
+        confident_misses = [
+            month
+            for month, probability in probability_cache.items()
+            if (
+                starting_working_months <= month < best
+                and probability
+                < target_probability_pct - uncertainty_margin_pct
+            )
+        ]
+        latest_confident_miss = (
+            max(confident_misses)
+            if confident_misses
+            else starting_working_months
         )
-        near_target_index = next(
-            (
-                i
-                for i, month in enumerate(tested_before_best)
-                if probability_cache[month]
-                >= target_probability_pct - uncertainty_margin_pct
-            ),
-            len(tested_before_best) - 1,
-        )
-        verification_index = max(0, near_target_index - 1)
         verification_start = max(
             starting_working_months,
-            tested_before_best[verification_index],
+            lo - local_dip_pad_months,
+            latest_confident_miss,
         )
+        verification_start = min(verification_start, best)
         if verbose:
             logger.info(
                 f"  Verifying each month from {verification_start} to {best} "
-                "to handle locally non-monotone Monte Carlo estimates."
+                f"(margin ±{uncertainty_margin_pct:.1f}pp, pad {local_dip_pad_months}m) "
+                "for local non-monotone Monte Carlo estimates."
+            )
+        if progress_callback:
+            progress_callback(
+                {
+                    "type": "search_refining",
+                    "working_months": best,
+                    "lo": verification_start,
+                    "hi": best,
+                }
             )
         for month in range(verification_start, best + 1):
             _test(month)
