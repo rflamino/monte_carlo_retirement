@@ -7,12 +7,14 @@ import math
 import numpy as np
 import pytest
 
-from config import Config
+from config import Config, OtherIncomeStreamConfig
 from constants import MONTHS_PER_YEAR, SMALL_EPSILON
 from simulation import (
     RetirementMonteCarloSimulator,
     arithmetic_to_log_params,
     median_first_year_withdrawal_rate,
+    stream_event_month_from_t0,
+    stream_marker_year_from_t0,
     trajectory_time_points,
 )
 
@@ -539,6 +541,208 @@ def test_pension_covers_after_portfolio_depleted():
     summary, _, _, _, _, _, _ = sim.run_monte_carlo_simulations(0, 5)
     assert sim._success_probability(summary) == pytest.approx(100.0)
     assert (summary["Final Balance"] <= SMALL_EPSILON).all()
+
+
+def _deterministic_config(**overrides) -> Config:
+    defaults = {
+        "monthly_contribution": 0.0,
+        "inflation_rate_mean": 0.0,
+        "inflation_rate_volatility": 0.0,
+        "inv1_returns_mean": 0.0,
+        "inv1_returns_volatility": 0.0,
+        "inv2_premium_over_inflation_mean": 0.0,
+        "inv2_premium_over_inflation_volatility": 0.0,
+        "inv1_use_realized_gains_tax_system": False,
+        "inv1_annual_tax_on_gains_rate": 0.0,
+        "inv2_use_realized_gains_tax_system": False,
+        "inv2_annual_tax_on_gains_rate": 0.0,
+    }
+    defaults.update(overrides)
+    return _base_config(**defaults)
+
+
+def test_legacy_income_stream_defaults_to_monthly():
+    stream = OtherIncomeStreamConfig(
+        name="Pension",
+        monthly_amount_today=1000.0,
+        start_at_age=65.0,
+        tax_rate=0.0,
+    )
+    assert stream.kind == "monthly"
+    assert stream.lump_sum_today == 0.0
+
+
+def test_stream_event_month_from_t0():
+    assert stream_event_month_from_t0(40.0, 40.0) == 0
+    assert stream_event_month_from_t0(40.0, 40.5) == 6
+    assert stream_event_month_from_t0(40.0, 65.0) == 300
+    assert stream_event_month_from_t0(40.0, 39.0) is None
+
+
+def test_surplus_monthly_income_is_invested():
+    """After-tax income above expenses is deposited, not discarded."""
+    config = _deterministic_config(
+        current_age=60.0,
+        initial_balance=0.0,
+        monthly_expenses=1_000.0,
+        retirement_years=1,
+        other_income_streams=[
+            {
+                "name": "Pension",
+                "monthly_amount_today": 2_000.0,
+                "start_at_age": 60.0,
+                "duration_years": None,
+                "inflation_indexed": True,
+                "tax_rate": 0.0,
+            }
+        ],
+        seed=1,
+    )
+    result = RetirementMonteCarloSimulator(config)._run_single_simulation_path(
+        working_months=0, path_seed=1
+    )
+    assert result["Success"] is True
+    assert result["Final Balance"] == pytest.approx(12_000.0)
+    assert result["First Year Gross Withdrawal"] == pytest.approx(0.0)
+
+
+def test_inheritance_during_retirement_is_invested():
+    """A lump sum at a retirement age offsets that month then funds later spending."""
+    config = _deterministic_config(
+        current_age=60.0,
+        initial_balance=12_000.0,
+        monthly_expenses=1_000.0,
+        retirement_years=10,
+        other_income_streams=[
+            {
+                "name": "Inheritance",
+                "kind": "lump_sum",
+                "lump_sum_today": 120_000.0,
+                "start_at_age": 61.0,
+                "inflation_indexed": True,
+                "tax_rate": 0.0,
+            }
+        ],
+        seed=1,
+    )
+    result = RetirementMonteCarloSimulator(config)._run_single_simulation_path(
+        working_months=0, path_seed=1
+    )
+    assert result["Success"] is True
+    # Year 0 spends the $12k nest egg. At 61, $120k arrives; $1k covers that
+    # month and $119k is invested. 107 remaining months × $1k = $107k spent.
+    assert result["Final Balance"] == pytest.approx(12_000.0)
+
+    config_no = config.model_copy(update={"other_income_streams": []})
+    result_no = RetirementMonteCarloSimulator(config_no)._run_single_simulation_path(
+        working_months=0, path_seed=1
+    )
+    assert result_no["Success"] is False
+
+
+def test_inheritance_during_work_is_deposited():
+    """Lump sums before retirement are invested in the working phase."""
+    config = _deterministic_config(
+        current_age=40.0,
+        initial_balance=10_000.0,
+        monthly_expenses=0.0,
+        retirement_years=1,
+        other_income_streams=[
+            {
+                "name": "Inheritance",
+                "kind": "lump_sum",
+                "lump_sum_today": 100_000.0,
+                "start_at_age": 41.0,
+                "inflation_indexed": True,
+                "tax_rate": 0.20,
+            }
+        ],
+        seed=2,
+    )
+    result = RetirementMonteCarloSimulator(config)._run_single_simulation_path(
+        working_months=24, path_seed=2
+    )
+    assert result["Start Balance"] == pytest.approx(90_000.0)
+    assert result["Final Balance"] == pytest.approx(90_000.0)
+    assert stream_marker_year_from_t0(
+        40.0, 24, config.other_income_streams[0]
+    ) == pytest.approx(1.0)
+
+
+def test_inheritance_in_the_past_is_skipped():
+    config = _deterministic_config(
+        current_age=40.0,
+        initial_balance=10_000.0,
+        monthly_expenses=0.0,
+        retirement_years=1,
+        other_income_streams=[
+            {
+                "name": "Already received",
+                "kind": "lump_sum",
+                "lump_sum_today": 100_000.0,
+                "start_at_age": 35.0,
+                "inflation_indexed": True,
+                "tax_rate": 0.0,
+            }
+        ],
+        seed=3,
+    )
+    result = RetirementMonteCarloSimulator(config)._run_single_simulation_path(
+        working_months=12, path_seed=3
+    )
+    assert result["Start Balance"] == pytest.approx(10_000.0)
+
+
+def test_indexed_inheritance_inflates_until_receipt():
+    config = _deterministic_config(
+        current_age=40.0,
+        initial_balance=0.0,
+        monthly_expenses=0.0,
+        retirement_years=1,
+        allocation_inv1_pct=1.0,
+        inflation_rate_mean=0.12,
+        other_income_streams=[
+            {
+                "name": "Inheritance",
+                "kind": "lump_sum",
+                "lump_sum_today": 100_000.0,
+                "start_at_age": 41.0,
+                "inflation_indexed": True,
+                "tax_rate": 0.0,
+            }
+        ],
+        seed=4,
+    )
+    # Work two years so age 41 falls in the accumulation phase, not on the
+    # retirement boundary. 100% Inv1 at 0% return holds the lump after deposit.
+    result = RetirementMonteCarloSimulator(config)._run_single_simulation_path(
+        working_months=24, path_seed=4
+    )
+    assert result["Start Balance"] == pytest.approx(112_000.0)
+
+    config_nominal = _deterministic_config(
+        current_age=40.0,
+        initial_balance=0.0,
+        monthly_expenses=0.0,
+        retirement_years=1,
+        allocation_inv1_pct=1.0,
+        inflation_rate_mean=0.12,
+        other_income_streams=[
+            {
+                "name": "Inheritance",
+                "kind": "lump_sum",
+                "lump_sum_today": 100_000.0,
+                "start_at_age": 41.0,
+                "inflation_indexed": False,
+                "tax_rate": 0.0,
+            }
+        ],
+        seed=4,
+    )
+    result_nominal = RetirementMonteCarloSimulator(
+        config_nominal
+    )._run_single_simulation_path(working_months=24, path_seed=4)
+    assert result_nominal["Start Balance"] == pytest.approx(100_000.0)
 
 
 def test_withdrawal_rate_trajectory_matches_first_year():

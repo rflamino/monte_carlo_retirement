@@ -611,6 +611,14 @@ body {
   margin-bottom: 10px;
 }
 
+.cfg-stream-kind {
+  width: auto;
+  flex: 0 0 auto;
+  min-width: 11.5rem;
+  padding-right: 24px;
+  cursor: pointer;
+}
+
 .cfg-stream-name {
   flex: 1;
   font-weight: 500;
@@ -632,8 +640,14 @@ body {
   margin-bottom: 8px;
 }
 
+.cfg-add-stream-row {
+  display: flex;
+  gap: 8px;
+}
+
 .cfg-add-stream {
-  width: 100%;
+  flex: 1;
+  width: auto;
   border-style: dashed;
   color: var(--accent-hover);
   border-color: var(--accent-border);
@@ -1218,6 +1232,10 @@ body {
 
   .cfg-grid {
     grid-template-columns: 1fr;
+  }
+
+  .cfg-add-stream-row {
+    flex-direction: column;
   }
 
   .cfg-field-wide {

@@ -23,7 +23,7 @@ from simulation import (
     RetirementMonteCarloSimulator,
     median_first_year_withdrawal_rate,
     retirement_age,
-    stream_payment_start_month_index,
+    stream_marker_year_from_t0,
     trajectory_time_points,
 )
 
@@ -476,21 +476,14 @@ def _build_result(
     reference_lines = []
     reference_lines.append({"name": "Retirement Starts", "year": retirement_year_index})
     for stream in (config.other_income_streams or []):
-        if (
-            stream.monthly_amount_today <= SMALL_EPSILON
-            or stream.duration_years == 0
-        ):
+        start_yr = stream_marker_year_from_t0(
+            config.current_age, required_w_months, stream
+        )
+        if start_yr is None:
             continue
-        pay_start_month = stream_payment_start_month_index(
-            config.current_age, required_w_months, stream.start_at_age
-        )
-        start_yr = round(
-            retirement_year_index + pay_start_month / MONTHS_PER_YEAR,
-            3,
-        )
         reference_lines.append({
             "name": stream.name,
-            "year": start_yr,
+            "year": round(start_yr, 3),
         })
 
     withdrawal_rate_data = None

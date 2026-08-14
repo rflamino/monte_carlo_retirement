@@ -11,7 +11,7 @@ Includes a **FastAPI backend** and **React frontend** for interactive simulation
 * **Dual-asset portfolio** — Equity (Inv1) + inflation-linked safer asset (Inv2), with rebalancing and tax on sales/gains.
 * **Lognormal returns** — Arithmetic mean/vol in config; converted so \(E[\text{annual gross}] = 1 + \text{mean}\). Optional equity–inflation correlation across the full `[-1, 1]` range.
 * **Monthly inflation accrual** — Price level compounds monthly (no full-year bump on partial years).
-* **Age-based other income** — Pensions, Social Security, rent, etc. via `current_age` + `start_at_age`.
+* **Age-based other income** — Pensions, Social Security, rent, etc. via `current_age` + `start_at_age`. Lump-sum inheritances are received at a given age (including during the working years) and invested after tax.
 * **Success = funded spending** — A path succeeds if every retirement year’s expenses are covered by portfolio withdrawals and/or after-tax other income. Ending at \$0 is allowed when income alone covers spending.
 * **Verified bracket search** — Brackets and bisects the transition, then checks every month in the statistically plausible target region to handle locally non-monotone Monte Carlo estimates. Search and final runs use independent seed streams.
 * **Web UI** — Form + JSON config editor, dark mode, field tip balloons, live SSE progress, trajectory bands with numbered timeline markers, final-balance histogram.
@@ -95,6 +95,7 @@ uv run pytest tests/ -v
 1. **Accumulation** — `working_months` of contributions, returns, inflation, and tax.
 2. **Retirement** — `retirement_years` of spending. Net portfolio withdrawal each month =
    \(\max(0,\ \text{expenses} - \text{after-tax other income})\).
+   Any surplus after-tax income is invested in the portfolio.
 
 **Retirement age** = `current_age + working_months / 12`.
 
@@ -112,13 +113,15 @@ with each withdrawal inflation-adjusted back to retirement-date dollars. This is
 
 ### Other income timing
 
-For each stream, payments begin at:
+**Monthly** streams (pensions, rent) begin at:
 
 \[
 \max(\text{retirement age},\ \texttt{start\_at\_age})
 \]
 
 Payments start on the first monthly payment date at or after that age. Duration is counted in months from payment start (`duration_years × 12`). Indexed streams track the simulated monthly price level from T=0; non-indexed streams lock their nominal amount on the first payment date.
+
+**Lump-sum** streams (`kind: "lump_sum"`, e.g. an inheritance) are received at `start_at_age` even if that is still during the working phase. The after-tax amount is deposited into the portfolio (and in retirement it first offsets that month’s spending). Indexed lump sums grow with the price level until receipt; non-indexed lump sums pay the T=0 nominal. An age already in the past is ignored (put it in `initial_balance`).
 
 **Breaking change:** `start_after_retirement_years` was replaced by `start_at_age`. Old configs must be updated (set `current_age` and each stream’s `start_at_age`).
 
@@ -259,11 +262,12 @@ Accrues **monthly**. Retirement expenses and indexed income are priced from the 
 
 ### 7. Other income streams
 
-List of objects. Example:
+List of objects. Monthly example:
 
 ```json
 {
   "name": "State Pension",
+  "kind": "monthly",
   "monthly_amount_today": 4000.0,
   "start_at_age": 65.0,
   "duration_years": null,
@@ -272,13 +276,28 @@ List of objects. Example:
 }
 ```
 
+Inheritance / lump-sum example:
+
+```json
+{
+  "name": "Inheritance",
+  "kind": "lump_sum",
+  "lump_sum_today": 200000.0,
+  "start_at_age": 70.0,
+  "inflation_indexed": true,
+  "tax_rate": 0.0
+}
+```
+
 | Key | Type | Description |
 | :--- | :--- | :--- |
 | `name` | String | Label (charts, logs, reference markers). |
-| `monthly_amount_today` | Float | Monthly amount in T=0 real terms. |
-| `start_at_age` | Float | Age when the stream becomes eligible. |
-| `duration_years` | Integer / `null` | Years of payments after they begin; `null` = indefinite. |
-| `inflation_indexed` | Boolean | `true`: tracks inflation from T=0. `false`: fixed nominal at payment start. |
+| `kind` | `"monthly"` / `"lump_sum"` | Recurring income vs one-time amount. Defaults to `"monthly"`. |
+| `monthly_amount_today` | Float | Monthly amount in T=0 real terms (`kind: monthly`). |
+| `lump_sum_today` | Float | One-time amount in T=0 real terms (`kind: lump_sum`). |
+| `start_at_age` | Float | Age when the stream becomes eligible (lump sums: age received). |
+| `duration_years` | Integer / `null` | Years of monthly payments after they begin; `null` = indefinite. Ignored for lump sums. |
+| `inflation_indexed` | Boolean | Monthly: `true` tracks inflation from T=0; `false` locks nominal at first payment. Lump sum: `true` inflates until receipt; `false` pays the T=0 nominal. |
 | `tax_rate` | Float | Flat tax on this stream (`0`–`1`). |
 
 -----
@@ -306,5 +325,5 @@ List of objects. Example:
 
 * Equity volatility in sample configs may be intentionally low for experimentation; raise toward ~15% for more realistic sequence risk.
 * Spending is modeled as constant real `monthly_expenses` (no healthcare ramp or spending smile).
-* Other-income tax is a flat rate, not progressive brackets.
+* Other-income tax is a flat rate, not progressive brackets. Surplus after-tax income (including inheritances) is invested at the target allocation.
 * Prefer a larger `num_simulations_search` if the final-run success rate often undershoots the search result.

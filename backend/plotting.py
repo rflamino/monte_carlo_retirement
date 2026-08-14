@@ -17,7 +17,9 @@ from constants import (
     MONTHS_PER_YEAR,
 )
 from simulation import (
-    stream_payment_start_month_index,
+    stream_has_cashflow,
+    stream_is_lump_sum,
+    stream_marker_year_from_t0,
     trajectory_time_points,
 )
 
@@ -93,9 +95,14 @@ def plot_simulation_results(
                     if stream.duration_years is not None
                     else ""
                 )
-                input_lines.append(
-                    f" {stream.name[:10]}: ${stream.monthly_amount_today:,.0f}/mo, from age {stream.start_at_age:g}{duration_str}, {stream.tax_rate * 100:.0f}%Tax"
-                )
+                if stream_is_lump_sum(stream):
+                    input_lines.append(
+                        f" {stream.name[:10]}: ${stream.lump_sum_today:,.0f} lump, at age {stream.start_at_age:g}, {stream.tax_rate * 100:.0f}%Tax"
+                    )
+                else:
+                    input_lines.append(
+                        f" {stream.name[:10]}: ${stream.monthly_amount_today:,.0f}/mo, from age {stream.start_at_age:g}{duration_str}, {stream.tax_rate * 100:.0f}%Tax"
+                    )
 
     output_lines = [
         "--- Results ---",
@@ -356,29 +363,24 @@ def plot_portfolio_trajectories(
                     f"Income stream at index {i} is missing 'name' or 'start_at_age' attribute. Skipping."
                 )
                 continue
-            if (
-                stream.monthly_amount_today <= SMALL_EPSILON
-                or stream.duration_years == 0
-            ):
+            if not stream_has_cashflow(stream):
                 continue
 
-            payment_start_month = stream_payment_start_month_index(
-                input_config.current_age, working_months, stream.start_at_age
+            stream_start_sim_year = stream_marker_year_from_t0(
+                input_config.current_age, working_months, stream
             )
-            stream_start_sim_year = (
-                working_months + payment_start_month
-            ) / MONTHS_PER_YEAR
-            pay_age = (
-                input_config.current_age + stream_start_sim_year
-            )
+            if stream_start_sim_year is None:
+                continue
+            pay_age = input_config.current_age + stream_start_sim_year
 
             if len(years_x_axis) > 0 and 0 <= stream_start_sim_year <= max_years_plot:
+                verb = "Received" if stream_is_lump_sum(stream) else "Starts"
                 ax.axvline(
                     x=stream_start_sim_year,
                     color=colors[i % len(colors)],
                     linestyle=line_styles[i % len(line_styles)],
                     linewidth=1.0,
-                    label=f"{stream.name} Starts (age {pay_age:.0f}, yr {stream_start_sim_year:.1f})",
+                    label=f"{stream.name} {verb} (age {pay_age:.0f}, yr {stream_start_sim_year:.1f})",
                 )
             elif len(years_x_axis) > 0 and stream_start_sim_year > max_years_plot:
                 logger.warning(

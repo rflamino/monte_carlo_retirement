@@ -4,8 +4,21 @@ import { getDefaultConfig } from '../api'
 
 const EMPTY_STREAM = {
   name: '',
+  kind: 'monthly',
   monthly_amount_today: 0,
+  lump_sum_today: 0,
   start_at_age: 65,
+  duration_years: null,
+  inflation_indexed: true,
+  tax_rate: 0,
+}
+
+const EMPTY_INHERITANCE = {
+  name: 'Inheritance',
+  kind: 'lump_sum',
+  monthly_amount_today: 0,
+  lump_sum_today: 0,
+  start_at_age: 70,
   duration_years: null,
   inflation_indexed: true,
   tax_rate: 0,
@@ -409,12 +422,12 @@ export default function ConfigEditor({ onSimulate, loading }) {
     })
   }
 
-  const addStream = () => {
+  const addStream = (template = EMPTY_STREAM) => {
     setConfig((prev) => {
       if (!prev) return prev
       return {
         ...prev,
-        other_income_streams: [...(prev.other_income_streams || []), { ...EMPTY_STREAM }],
+        other_income_streams: [...(prev.other_income_streams || []), { ...template }],
       }
     })
     setOpenSections((s) => ({ ...s, income: true }))
@@ -801,13 +814,24 @@ export default function ConfigEditor({ onSimulate, loading }) {
             {streams.length === 0 && (
               <p className="cfg-empty-streams">No income streams yet.</p>
             )}
-            {streams.map((stream, i) => (
+            {streams.map((stream, i) => {
+              const isLump = stream.kind === 'lump_sum'
+              return (
               <div key={i} className="cfg-stream">
                 <div className="cfg-stream-head">
+                  <select
+                    className="cfg-input cfg-stream-kind"
+                    value={isLump ? 'lump_sum' : 'monthly'}
+                    onChange={(e) => updateStream(i, 'kind', e.target.value)}
+                    aria-label="Income type"
+                  >
+                    <option value="monthly">Monthly income</option>
+                    <option value="lump_sum">Inheritance / lump sum</option>
+                  </select>
                   <input
                     className="cfg-input cfg-stream-name"
                     type="text"
-                    placeholder="Stream name"
+                    placeholder={isLump ? 'Inheritance name' : 'Stream name'}
                     value={stream.name ?? ''}
                     onChange={(e) => updateStream(i, 'name', e.target.value)}
                   />
@@ -821,19 +845,36 @@ export default function ConfigEditor({ onSimulate, loading }) {
                   </button>
                 </div>
                 <div className="cfg-grid">
+                  {isLump ? (
+                    <Field
+                      label="Lump-sum amount"
+                      hint="today’s $"
+                      tip="One-time amount in today’s dollars, received at the age below. After tax it is invested in the portfolio (it can also cover that month’s spending in retirement). Indexed: grows with inflation until received. Not indexed: paid as this nominal dollar amount."
+                    >
+                      <MoneyInput
+                        value={stream.lump_sum_today}
+                        onChange={(v) => updateStream(i, 'lump_sum_today', v ?? 0)}
+                      />
+                    </Field>
+                  ) : (
+                    <Field
+                      label="Monthly amount"
+                      hint="today’s $"
+                      tip="Income amount in today’s dollars. Inflated if indexed; otherwise fixed in nominal terms from when the stream starts."
+                    >
+                      <MoneyInput
+                        value={stream.monthly_amount_today}
+                        onChange={(v) => updateStream(i, 'monthly_amount_today', v ?? 0)}
+                      />
+                    </Field>
+                  )}
                   <Field
-                    label="Monthly amount"
-                    hint="today’s $"
-                    tip="Income amount in today’s dollars. Inflated if indexed; otherwise fixed in nominal terms from when the stream starts."
-                  >
-                    <MoneyInput
-                      value={stream.monthly_amount_today}
-                      onChange={(v) => updateStream(i, 'monthly_amount_today', v ?? 0)}
-                    />
-                  </Field>
-                  <Field
-                    label="Starts at age"
-                    tip="Age when this income becomes eligible. Payments begin at max(retirement age, start-at-age). Retirement age = current age + working years."
+                    label={isLump ? 'Received at age' : 'Starts at age'}
+                    tip={
+                      isLump
+                        ? 'Age when the lump sum arrives. Unlike pensions, it is received during the working years if that age is before retirement, and invested from then on. If the age is already in the past, it is ignored (include it in starting balance).'
+                        : 'Age when this income becomes eligible. Payments begin at max(retirement age, start-at-age). Retirement age = current age + working years.'
+                    }
                   >
                     <NumberInput
                       value={stream.start_at_age}
@@ -843,21 +884,27 @@ export default function ConfigEditor({ onSimulate, loading }) {
                       onChange={(v) => updateStream(i, 'start_at_age', v ?? 0)}
                     />
                   </Field>
-                  <Field
-                    label="Duration"
-                    hint="years · blank = forever"
-                    tip="How many years payments last after they begin (from max(retirement age, start-at-age)). Leave blank for indefinite."
-                  >
-                    <NumberInput
-                      value={stream.duration_years}
-                      min={0}
-                      placeholder="∞"
-                      onChange={(v) => updateStream(i, 'duration_years', v)}
-                    />
-                  </Field>
+                  {!isLump && (
+                    <Field
+                      label="Duration"
+                      hint="years · blank = forever"
+                      tip="How many years payments last after they begin (from max(retirement age, start-at-age)). Leave blank for indefinite."
+                    >
+                      <NumberInput
+                        value={stream.duration_years}
+                        min={0}
+                        placeholder="∞"
+                        onChange={(v) => updateStream(i, 'duration_years', v)}
+                      />
+                    </Field>
+                  )}
                   <Field
                     label="Tax rate"
-                    tip="Income tax applied to this stream before it offsets portfolio withdrawals."
+                    tip={
+                      isLump
+                        ? 'Flat tax on the lump sum before the remainder is invested.'
+                        : 'Income tax applied to this stream before it offsets portfolio withdrawals. Any surplus after expenses is invested.'
+                    }
                   >
                     <PercentInput
                       value={stream.tax_rate}
@@ -868,20 +915,40 @@ export default function ConfigEditor({ onSimulate, loading }) {
                   <Field
                     label="Inflation indexed"
                     wide
-                    tip="On: amount keeps real purchasing power. Off: nominal amount is locked using the price level at the stream’s start date."
+                    tip={
+                      isLump
+                        ? 'On: today’s amount keeps real purchasing power until received. Off: this dollar amount is paid as a fixed nominal, with no inflation.'
+                        : 'On: amount keeps real purchasing power. Off: nominal amount is locked using the price level at the stream’s start date.'
+                    }
                   >
                     <Toggle
                       checked={!!stream.inflation_indexed}
                       onChange={(v) => updateStream(i, 'inflation_indexed', v)}
-                      label={stream.inflation_indexed ? 'Keeps pace with inflation' : 'Fixed nominal at start'}
+                      label={
+                        stream.inflation_indexed
+                          ? 'Keeps pace with inflation'
+                          : isLump
+                            ? 'Fixed T=0 nominal'
+                            : 'Fixed nominal at start'
+                      }
                     />
                   </Field>
                 </div>
               </div>
-            ))}
-            <button type="button" className="btn btn-sm cfg-add-stream" onClick={addStream}>
-              + Add income stream
-            </button>
+              )
+            })}
+            <div className="cfg-add-stream-row">
+              <button type="button" className="btn btn-sm cfg-add-stream" onClick={() => addStream()}>
+                + Add income stream
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm cfg-add-stream"
+                onClick={() => addStream(EMPTY_INHERITANCE)}
+              >
+                + Add inheritance
+              </button>
+            </div>
           </Section>
 
           <Section

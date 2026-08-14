@@ -63,6 +63,55 @@ def stream_payment_start_month_index(
     )
 
 
+def stream_is_lump_sum(stream) -> bool:
+    """True for one-time inheritance-style streams."""
+    return getattr(stream, "kind", "monthly") == "lump_sum"
+
+
+def stream_has_cashflow(stream) -> bool:
+    """Whether the stream should affect the simulation / timeline markers."""
+    if stream_is_lump_sum(stream):
+        return getattr(stream, "lump_sum_today", 0.0) > SMALL_EPSILON
+    return (
+        stream.monthly_amount_today > SMALL_EPSILON
+        and stream.duration_years != 0
+    )
+
+
+def stream_event_month_from_t0(
+    current_age: float, event_age: float
+) -> Optional[int]:
+    """
+    First month index from T=0 when age reaches ``event_age``.
+
+    0 means the event is at simulation start. ``None`` means the age is
+    already in the past (treat as already received / in initial_balance).
+    """
+    years = float(event_age) - float(current_age)
+    if years < -SMALL_EPSILON:
+        return None
+    if years <= SMALL_EPSILON:
+        return 0
+    return int(math.ceil(years * MONTHS_PER_YEAR - SMALL_EPSILON))
+
+
+def stream_marker_year_from_t0(
+    current_age: float, working_months: int, stream
+) -> Optional[float]:
+    """Years from T=0 to the first cashflow, for chart reference markers."""
+    if not stream_has_cashflow(stream):
+        return None
+    if stream_is_lump_sum(stream):
+        event_month = stream_event_month_from_t0(current_age, stream.start_at_age)
+        if event_month is None:
+            return None
+        return event_month / MONTHS_PER_YEAR
+    pay_start = stream_payment_start_month_index(
+        current_age, working_months, stream.start_at_age
+    )
+    return (working_months + pay_start) / MONTHS_PER_YEAR
+
+
 def age_at_retirement_year(
     current_age: float, working_months: int, year_num: int
 ) -> float:
@@ -270,6 +319,30 @@ class RetirementMonteCarloSimulator:
             else 0.0
         )
         return max(0.0, balance - tax)
+
+    def _deposit_cash(
+        self,
+        amount: float,
+        bal_inv1: float,
+        cb_inv1: float,
+        bal_inv2: float,
+        cb_inv2: float,
+    ) -> Tuple[float, float, float, float]:
+        """Invest after-tax cash at the target allocation; cash in is new basis."""
+        if amount <= SMALL_EPSILON:
+            return bal_inv1, cb_inv1, bal_inv2, cb_inv2
+        d1 = amount * self.params_model.allocation_inv1_pct
+        d2 = amount - d1
+        return bal_inv1 + d1, cb_inv1 + d1, bal_inv2 + d2, cb_inv2 + d2
+
+    @staticmethod
+    def _after_tax_lump_nominal(stream, price_level: float) -> float:
+        gross = (
+            stream.lump_sum_today * price_level
+            if stream.inflation_indexed
+            else stream.lump_sum_today
+        )
+        return gross * (1.0 - stream.tax_rate)
 
     def _rebalance_portfolio(
         self,
@@ -509,6 +582,43 @@ class RetirementMonteCarloSimulator:
         shock_idx = 0
         pre_retirement_tax_failed = False
 
+        lump_details: List[dict] = []
+        for income_config in p.other_income_streams:
+            if not stream_is_lump_sum(income_config):
+                continue
+            event_month = stream_event_month_from_t0(
+                p.current_age, income_config.start_at_age
+            )
+            if event_month is None:
+                continue
+            lump_details.append(
+                {"config": income_config, "event_month": event_month}
+            )
+
+        # Lump sums dated at current_age arrive before any working-month growth.
+        # If retirement starts immediately (working_months == 0), they are
+        # applied in the first retirement month instead so they can offset spending.
+        if working_months > 0:
+            t0_lumps = sum(
+                self._after_tax_lump_nominal(detail["config"], 1.0)
+                for detail in lump_details
+                if detail["event_month"] == 0
+            )
+            (
+                balance_inv1,
+                cost_basis_inv1,
+                balance_inv2,
+                cost_basis_inv2,
+            ) = self._deposit_cash(
+                t0_lumps,
+                balance_inv1,
+                cost_basis_inv1,
+                balance_inv2,
+                cost_basis_inv2,
+            )
+            if t0_lumps > SMALL_EPSILON:
+                yearly_trajectory[0] = balance_inv1 + balance_inv2
+
         # --- ACCUMULATION (WORKING) PHASE ---
         for m_idx in range(1, working_months + 1):
             if (m_idx - 1) % MONTHS_PER_YEAR == 0 and m_idx > 1:
@@ -545,6 +655,29 @@ class RetirementMonteCarloSimulator:
             cost_basis_inv1 += contrib_m_inv1
             balance_inv2 += contrib_m_inv2
             cost_basis_inv2 += contrib_m_inv2
+
+            work_lumps = sum(
+                self._after_tax_lump_nominal(
+                    detail["config"], master_cumulative_inflation
+                )
+                for detail in lump_details
+                if (
+                    detail["event_month"] == m_idx
+                    and detail["event_month"] < working_months
+                )
+            )
+            (
+                balance_inv1,
+                cost_basis_inv1,
+                balance_inv2,
+                cost_basis_inv2,
+            ) = self._deposit_cash(
+                work_lumps,
+                balance_inv1,
+                cost_basis_inv1,
+                balance_inv2,
+                cost_basis_inv2,
+            )
 
             balance_inv1, cost_basis_inv1, balance_inv2, cost_basis_inv2 = (
                 self._rebalance_portfolio(
@@ -599,8 +732,11 @@ class RetirementMonteCarloSimulator:
         # Convert stream age dates to retirement-month indices. This honors fractional
         # retirement ages and starts each stream on the first monthly payment date at
         # or after start_at_age. Duration is then exactly N * 12 payments.
+        # Lump sums are scheduled from T=0 (including the working phase) above.
         path_specific_other_income_streams_details: List[dict] = []
         for income_config in p.other_income_streams:
+            if stream_is_lump_sum(income_config):
+                continue
             start_month = stream_payment_start_month_index(
                 p.current_age,
                 working_months,
@@ -676,9 +812,23 @@ class RetirementMonteCarloSimulator:
                         1.0 - income_config.tax_rate
                     )
 
+                abs_month = working_months + retirement_month_index
+                for detail in lump_details:
+                    if (
+                        detail["event_month"] >= working_months
+                        and detail["event_month"] == abs_month
+                    ):
+                        net_other_monthly_income += self._after_tax_lump_nominal(
+                            detail["config"], price_level_at_month_start
+                        )
+
                 monthly_withdrawal_needed = max(
                     0.0,
                     nominal_monthly_expenses - net_other_monthly_income,
+                )
+                surplus_to_invest = max(
+                    0.0,
+                    net_other_monthly_income - nominal_monthly_expenses,
                 )
 
                 total_balance_before_month = balance_inv1 + balance_inv2
@@ -788,6 +938,19 @@ class RetirementMonteCarloSimulator:
                     < monthly_withdrawal_needed - SMALL_EPSILON
                 ):
                     year_funding_failed = True
+
+                (
+                    balance_inv1,
+                    cost_basis_inv1,
+                    balance_inv2,
+                    cost_basis_inv2,
+                ) = self._deposit_cash(
+                    surplus_to_invest,
+                    balance_inv1,
+                    cost_basis_inv1,
+                    balance_inv2,
+                    cost_basis_inv2,
+                )
 
                 balance_inv1, cost_basis_inv1, balance_inv2, cost_basis_inv2 = (
                     self._rebalance_portfolio(

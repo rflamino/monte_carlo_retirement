@@ -22,21 +22,31 @@ def log_input_parameters(config: Config) -> None:
             logger.info(f"{key.replace('_', ' ').title()}:")
             if config.other_income_streams:
                 for stream_model in config.other_income_streams:
-                    duration_str = (
-                        f", lasts {stream_model.duration_years} yrs"
-                        if stream_model.duration_years is not None
-                        else ", lasts indefinitely"
-                    )
                     inflation_idx_str = (
                         " (Fully Inflation Adj.)"
                         if stream_model.inflation_indexed
                         else " (Nominal Fixed at Stream Start)"
                     )
-                    logger.info(
-                        f"  - {stream_model.name}: ${stream_model.monthly_amount_today:,.0f}/mo (T=0 real value), "
-                        f"starts at age {stream_model.start_at_age:g}{duration_str}{inflation_idx_str}, "
-                        f"Tax: {stream_model.tax_rate * 100:.0f}%"
-                    )
+                    tax_str = f"Tax: {stream_model.tax_rate * 100:.0f}%"
+                    if getattr(stream_model, "kind", "monthly") == "lump_sum":
+                        if not stream_model.inflation_indexed:
+                            inflation_idx_str = " (Fixed T=0 nominal)"
+                        logger.info(
+                            f"  - {stream_model.name}: ${stream_model.lump_sum_today:,.0f} lump sum "
+                            f"(T=0 real value), at age {stream_model.start_at_age:g}"
+                            f"{inflation_idx_str}, {tax_str}"
+                        )
+                    else:
+                        duration_str = (
+                            f", lasts {stream_model.duration_years} yrs"
+                            if stream_model.duration_years is not None
+                            else ", lasts indefinitely"
+                        )
+                        logger.info(
+                            f"  - {stream_model.name}: ${stream_model.monthly_amount_today:,.0f}/mo (T=0 real value), "
+                            f"starts at age {stream_model.start_at_age:g}{duration_str}{inflation_idx_str}, "
+                            f"{tax_str}"
+                        )
             else:
                 logger.info("  - None")
         elif key == "target_probability":

@@ -1,6 +1,6 @@
 import os
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, ValidationInfo
 from loguru import logger
 
@@ -15,32 +15,52 @@ class OtherIncomeStreamConfig(BaseModel):
     name: str = Field(
         ..., description="Name of the income stream (e.g., 'Rental Income', 'Pension')."
     )
+    kind: Literal["monthly", "lump_sum"] = Field(
+        "monthly",
+        description=(
+            "monthly = recurring income (pension, rent). "
+            "lump_sum = one-time amount at start_at_age (inheritance)."
+        ),
+    )
     monthly_amount_today: float = Field(
-        ...,
+        0.0,
         ge=0,
         description="Current monthly amount of this income in today's (T=0) real terms.",
+    )
+    lump_sum_today: float = Field(
+        0.0,
+        ge=0,
+        description=(
+            "One-time amount in today's (T=0) real terms. Used when kind is lump_sum."
+        ),
     )
     start_at_age: float = Field(
         ...,
         ge=0,
         le=120,
         description=(
-            "Age when this income becomes eligible. Payments begin at "
+            "Age when this income becomes eligible. Monthly payments begin at "
             "max(retirement_age, start_at_age), where retirement_age = "
-            "current_age + working_months/12."
+            "current_age + working_months/12. Lump sums are received at "
+            "start_at_age even during the working phase."
         ),
     )
     duration_years: Optional[int] = Field(
         None,
         ge=0,
         description=(
-            "How many years payments last after they begin "
-            "(from max(retirement_age, start_at_age)). None = indefinitely."
+            "How many years monthly payments last after they begin "
+            "(from max(retirement_age, start_at_age)). None = indefinitely. "
+            "Ignored for lump_sum streams."
         ),
     )
     inflation_indexed: bool = Field(
         True,
-        description="If True, keeps pace with inflation from T=0. If False, its nominal value is fixed based on its value at its start date.",
+        description=(
+            "If True, keeps pace with inflation from T=0. If False, monthly "
+            "streams lock their nominal value at first payment; lump sums pay "
+            "the T=0 dollar amount with no inflation."
+        ),
     )
     tax_rate: float = Field(
         ..., ge=0.0, le=1.0, description="Tax rate applied to this income stream."
