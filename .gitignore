@@ -79,6 +79,8 @@ frontend/dist/
 ret_proj_*.png
 # generated logs
 ret_proj_*.log
+# generated results JSON
+ret_proj_*_RESULTS.json
 server.log
 # personal config files
 reinaldo.json 

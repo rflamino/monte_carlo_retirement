@@ -164,6 +164,8 @@ Interactive docs: `http://localhost:8080/docs`.
 
 | Field | Content |
 | :---- | :------ |
+| `scenario` | Scenario nickname |
+| `seed` | Actual RNG seed used (even when config `seed` was `null`) |
 | `summary` | Estimated/overridden working months, **retirement age**, success probability, first-year real withdrawal rate, median balances, percentiles (P1–P99) |
 | `trajectory` | Time-indexed nominal percentiles (P5–P95) and sample paths; partial working years use the exact retirement date |
 | `trajectory_real` | Same structure in today’s purchasing power (÷ cumulative inflation) |
@@ -307,6 +309,7 @@ Inheritance / lump-sum example:
 ### CLI
 
 * **Log:** `ret_proj_log_YYYYMMDD_HHMMSS.log`
+* **Results JSON:** `ret_proj_[Scenario]_[Timestamp]_RESULTS.json` — full run envelope (`generated_at`, `seed`, `config`, summary, trajectories, histograms, search curve). Same shape as the web “Download results” file.
 * **Histogram:** `ret_proj_[Scenario]_[Timestamp]_HIST.png`
 * **Trajectories:** `ret_proj_[Scenario]_[Timestamp]_TRAJ.png`
 
@@ -314,6 +317,7 @@ Inheritance / lump-sum example:
 
 * **Config editor** — Form sections with tips, Load/Save/Reset, Form ↔ JSON, dark mode toggle.
 * **Summary card** — Working period, retirement age, success %, target, first-year withdrawal rate, median balances, percentiles.
+* **Download results** — Saves a self-contained JSON envelope (config + seed + all chart data) matching the CLI `*_RESULTS.json` file.
 * **Success vs working period** — Search curve of success probability by months saved (target + selected estimate).
 * **Portfolio trajectories** — Percentile bands, median, sample paths; toggle **Nominal** vs **Real (today’s $)**; numbered reference markers.
 * **Withdrawal rate over time** — Inflation-adjusted portfolio withdrawal as % of the balance at retirement start (Trinity/Bengen basis), with a **4% reference line**. Constant-real spending is flat; the series falls when pensions or other income begin.

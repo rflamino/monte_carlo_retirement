@@ -963,6 +963,7 @@ body {
   align-items: baseline;
   gap: 16px;
   margin-bottom: 20px;
+  flex-wrap: wrap;
 }
 
 .results-header h2 {
@@ -978,6 +979,10 @@ body {
   background: var(--bg-muted);
   padding: 3px 10px;
   border-radius: 12px;
+}
+
+.results-download {
+  margin-left: auto;
 }
 
 /* ===== Cards ===== */

@@ -10,9 +10,41 @@ import SimulationProgress from './components/SimulationProgress'
 import { runSimulationStream } from './api'
 import { applyTheme, getInitialTheme } from './theme'
 
+function downloadResultsJson(results, config) {
+  const { seed: resultSeed, ...body } = results
+    const envelope = {
+    generated_at: new Date().toISOString().slice(0, 19),
+    seed: resultSeed ?? config?.seed ?? null,
+    config: config ?? null,
+    ...body,
+  }
+  const name = (results.scenario || 'results')
+    .replace(/[^\w\-]+/g, '_')
+    .replace(/^_|_$/g, '')
+  const now = new Date()
+  const stamp =
+    now.getFullYear().toString() +
+    String(now.getMonth() + 1).padStart(2, '0') +
+    String(now.getDate()).padStart(2, '0') +
+    '_' +
+    String(now.getHours()).padStart(2, '0') +
+    String(now.getMinutes()).padStart(2, '0') +
+    String(now.getSeconds()).padStart(2, '0')
+  const blob = new Blob([JSON.stringify(envelope, null, 2) + '\n'], {
+    type: 'application/json',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `ret_proj_${name || 'results'}_${stamp}_RESULTS.json`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 export default function App() {
   const [theme, setTheme] = useState(getInitialTheme)
   const [results, setResults] = useState(null)
+  const [runConfig, setRunConfig] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
   const [elapsed, setElapsed] = useState(null)
@@ -32,6 +64,7 @@ export default function App() {
     setLoading(true)
     setError(null)
     setResults(null)
+    setRunConfig(config)
     setElapsed(null)
     setPhase(null)
     setIterations([])
@@ -112,6 +145,14 @@ export default function App() {
             <div className="results-header">
               <h2>{results.scenario}</h2>
               {elapsed && <span className="elapsed">Completed in {elapsed}s</span>}
+              <button
+                type="button"
+                className="btn btn-sm results-download"
+                onClick={() => downloadResultsJson(results, runConfig)}
+                title="Download results as JSON"
+              >
+                Download results
+              </button>
             </div>
             <SummaryCard summary={results.summary} />
             {results.search_curve && (

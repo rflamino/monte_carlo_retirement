@@ -9,6 +9,11 @@ from simulation import (
     RetirementMonteCarloSimulator,
     median_first_year_withdrawal_rate,
 )
+from results import (
+    assemble_simulation_result,
+    make_results_envelope,
+    write_results_json,
+)
 from plotting import plot_simulation_results, plot_portfolio_trajectories
 from constants import SMALL_EPSILON, MONTHS_PER_YEAR
 
@@ -70,7 +75,7 @@ def main():
     logger.info(
         f"--- Estimating Required Working Months for '{config.Nickname}' ---"
     )
-    required_w_months, achieved_prob_search, _search_curve = (
+    required_w_months, achieved_prob_search, search_curve = (
         simulator.find_minimum_working_months(verbose=True)
     )
 
@@ -96,10 +101,10 @@ def main():
         final_summary_df,
         final_trajectory_percentiles_df,
         final_sample_trajectories,
-        _,
-        _,
-        _,
-        _,
+        wr_pct_df,
+        real_traj_pct_df,
+        sample_real_trajectories,
+        wr_observation_counts,
     ) = simulator.run_monte_carlo_simulations(
         working_months=required_w_months,
         num_simulations=config.num_simulations_main,
@@ -142,10 +147,28 @@ def main():
         final_summary_df,
     )
 
+    result = assemble_simulation_result(
+        config=config,
+        required_w_months=required_w_months,
+        summary_df=final_summary_df,
+        traj_pct_df=final_trajectory_percentiles_df,
+        sample_trajectories=final_sample_trajectories,
+        wr_pct_df=wr_pct_df,
+        real_traj_pct_df=real_traj_pct_df,
+        sample_real_trajectories=sample_real_trajectories,
+        wr_observation_counts=wr_observation_counts,
+        search_curve=search_curve,
+        seed=simulator.main_seed,
+    )
     safe_nickname = "".join(
         c if c.isalnum() or c in ["_", "-"] else "_" for c in config.Nickname
     )
     plot_file_base = f"ret_proj_{safe_nickname}_{current_timestamp_str}"
+    results_filename = f"{plot_file_base}_RESULTS.json"
+    write_results_json(
+        results_filename,
+        make_results_envelope(result, config, seed=simulator.main_seed),
+    )
 
     analysis_summary_for_plot = {
         "required_working_months": required_w_months,
@@ -175,7 +198,8 @@ def main():
         )
 
     logger.info(
-        f"--- Main execution finished for scenario '{config.Nickname}'. Outputs in current directory. Log: {log_filename} ---"
+        f"--- Main execution finished for scenario '{config.Nickname}'. "
+        f"Outputs in current directory. Log: {log_filename}; Results: {results_filename} ---"
     )
 
 

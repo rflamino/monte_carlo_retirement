@@ -1,12 +1,10 @@
 import asyncio
 import json
-import math
 import os
 import sys
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from starlette.responses import StreamingResponse
@@ -17,15 +15,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 from pydantic import BaseModel, Field
 
-from config import Config, ConfigurationError
-from constants import MONTHS_PER_YEAR, SMALL_EPSILON
-from simulation import (
-    RetirementMonteCarloSimulator,
-    median_first_year_withdrawal_rate,
-    retirement_age,
-    stream_marker_year_from_t0,
-    trajectory_time_points,
-)
+from config import Config
+from constants import MONTHS_PER_YEAR
+from results import assemble_simulation_result
+from simulation import RetirementMonteCarloSimulator
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +95,7 @@ class ReferenceLineData(BaseModel):
 
 class SimulationResponse(BaseModel):
     scenario: str
+    seed: Optional[int] = None
     summary: SimulationSummary
     trajectory: Optional[TrajectoryData] = None
     trajectory_real: Optional[TrajectoryData] = None
@@ -186,47 +180,6 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def _safe_float(value: float) -> Optional[float]:
-    """Convert NaN / Inf to None so JSON serialisation stays valid."""
-    if math.isnan(value) or math.isinf(value):
-        return None
-    return round(value, 2)
-
-
-def _dedupe_search_curve(points: List[dict]) -> List[dict]:
-    """Keep latest probability for each working_months, sorted ascending."""
-    by_months: Dict[int, dict] = {}
-    for p in points:
-        by_months[int(p["working_months"])] = p
-    return [by_months[m] for m in sorted(by_months)]
-
-
-def _traj_payload(
-    traj_pct_df, sample_paths, years: List[float]
-) -> Optional[dict]:
-    if traj_pct_df is None or traj_pct_df.empty:
-        return None
-    if len(years) != len(traj_pct_df):
-        raise ValueError(
-            "Trajectory time-point count does not match trajectory data "
-            f"({len(years)} != {len(traj_pct_df)})."
-        )
-    pct_dict: Dict[str, List[float]] = {}
-    for col in traj_pct_df.columns:
-        pct_dict[f"p{int(col * 100)}"] = [
-            round(float(v), 2) for v in traj_pct_df[col]
-        ]
-    return {
-        "years": years,
-        "percentiles": pct_dict,
-        "sample_paths": (
-            [[round(float(v), 2) for v in path] for path in sample_paths]
-            if sample_paths
-            else []
-        ),
-    }
-
 
 def _run_simulation(
     config: Config,
@@ -432,130 +385,19 @@ def _build_result(
         working_months=required_w_months,
         num_simulations=config.num_simulations_main,
     )
-
-    if summary_df.empty:
-        raise ValueError(f"Simulation for '{config.Nickname}' yielded no results.")
-
-    success_prob = (
-        summary_df["Success"].astype(bool).mean() * 100.0
-        if "Success" in summary_df.columns
-        else (summary_df["Final Balance"] > SMALL_EPSILON).mean() * 100.0
+    return assemble_simulation_result(
+        config=config,
+        required_w_months=required_w_months,
+        summary_df=summary_df,
+        traj_pct_df=traj_pct_df,
+        sample_trajectories=sample_trajectories,
+        wr_pct_df=wr_pct_df,
+        real_traj_pct_df=real_traj_pct_df,
+        sample_real_trajectories=sample_real_trajectories,
+        wr_observation_counts=wr_observation_counts,
+        search_curve=search_curve,
+        seed=simulator.main_seed,
     )
-    successful_mask = (
-        summary_df["Success"].astype(bool)
-        if "Success" in summary_df.columns
-        else summary_df["Final Balance"] > SMALL_EPSILON
-    )
-    successful = summary_df.loc[successful_mask, "Final Balance"]
-    median_final = float(successful.median()) if not successful.empty else 0.0
-    median_start = float(summary_df["Start Balance"].median())
-
-    swr = median_first_year_withdrawal_rate(summary_df)
-
-    pct_raw = summary_df["Final Balance"].quantile(
-        [0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99]
-    )
-    balance_percentiles = {
-        f"p{int(k * 100)}": round(max(0.0, float(v)), 2)
-        for k, v in pct_raw.items()
-    }
-
-    trajectory_years = trajectory_time_points(
-        required_w_months, config.retirement_years
-    )
-    trajectory_data = _traj_payload(
-        traj_pct_df, sample_trajectories, trajectory_years
-    )
-    trajectory_real_data = _traj_payload(
-        real_traj_pct_df, sample_real_trajectories, trajectory_years
-    )
-
-    retirement_year_index = required_w_months / MONTHS_PER_YEAR
-    required_working_years = round(required_w_months / MONTHS_PER_YEAR, 1)
-    ret_age = retirement_age(config.current_age, required_w_months)
-    reference_lines = []
-    reference_lines.append({"name": "Retirement Starts", "year": retirement_year_index})
-    for stream in (config.other_income_streams or []):
-        start_yr = stream_marker_year_from_t0(
-            config.current_age, required_w_months, stream
-        )
-        if start_yr is None:
-            continue
-        reference_lines.append({
-            "name": stream.name,
-            "year": round(start_yr, 3),
-        })
-
-    withdrawal_rate_data = None
-    if wr_pct_df is not None and not wr_pct_df.empty:
-        wr_years = [
-            retirement_year_index + i for i in range(len(wr_pct_df))
-        ]
-        wr_pct_dict: Dict[str, List[Optional[float]]] = {}
-        for col in wr_pct_df.columns:
-            series = []
-            for v in wr_pct_df[col]:
-                if v is None or (isinstance(v, float) and math.isnan(v)):
-                    series.append(None)
-                else:
-                    series.append(round(float(v), 3))
-            wr_pct_dict[f"p{int(col * 100)}"] = series
-        withdrawal_rate_data = {
-            "years": wr_years,
-            "percentiles": wr_pct_dict,
-            "observation_counts": wr_observation_counts or [],
-            "total_paths": int(len(summary_df)),
-        }
-
-    search_curve_data = None
-    if search_curve:
-        search_curve_data = {
-            "points": _dedupe_search_curve(search_curve),
-            "target_probability": config.target_probability,
-            "selected_working_months": required_w_months,
-        }
-
-    ruin_histogram = None
-    if "YearsToRuin" in summary_df.columns:
-        failed = summary_df.loc[~successful_mask, "YearsToRuin"].dropna()
-        ruin_histogram = {
-            "years_to_ruin": [round(float(v), 1) for v in failed],
-            "failure_count": int(len(failed)),
-            "total_paths": int(len(summary_df)),
-        }
-
-    return {
-        "scenario": config.Nickname,
-        "summary": {
-            "required_working_months": required_w_months,
-            "required_working_years": required_working_years,
-            "working_period_is_estimate": bool(search_curve),
-            "retirement_age": round(ret_age, 1),
-            "success_probability": round(float(success_prob), 2),
-            "target_probability": config.target_probability,
-            "median_start_balance": round(median_start, 2),
-            "median_final_balance_successful": round(median_final, 2),
-            "swr": _safe_float(swr),
-            "final_balance_percentiles": balance_percentiles,
-        },
-        "trajectory": trajectory_data,
-        "trajectory_real": trajectory_real_data,
-        "withdrawal_rate": withdrawal_rate_data,
-        "search_curve": search_curve_data,
-        "ruin_histogram": ruin_histogram,
-        "histogram": {
-            "final_balances": [
-                round(float(v), 2) for v in summary_df["Final Balance"]
-            ],
-            "start_balances": [
-                round(float(v), 2) for v in summary_df["Start Balance"]
-            ],
-            "success_flags": [
-                bool(v) for v in summary_df["Success"]
-            ],
-        },
-        "reference_lines": reference_lines,
-    }
 
 
 # ---------------------------------------------------------------------------

@@ -1009,6 +1009,8 @@ def test_api_outcomes_keep_success_flags_and_zero_balance_median():
     )
 
     class FakeSimulator:
+        main_seed = 99
+
         def run_monte_carlo_simulations(self, **_kwargs):
             return summary, None, None, None, None, None, None
 
@@ -1028,6 +1030,7 @@ def test_api_outcomes_keep_success_flags_and_zero_balance_median():
     assert result["histogram"]["success_flags"] == [True, True, False]
     assert result["ruin_histogram"]["failure_count"] == 1
     assert result["ruin_histogram"]["years_to_ruin"] == [0.5]
+    assert result["seed"] == 99
 
 
 def test_api_preserves_exact_fractional_timeline():
