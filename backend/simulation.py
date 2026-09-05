@@ -1,5 +1,6 @@
 import math
 import multiprocessing
+import multiprocessing.pool
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -7,7 +8,7 @@ import pandas as pd
 from loguru import logger
 
 from config import Config
-from constants import MONTHS_PER_YEAR, SMALL_EPSILON
+from constants import MAX_SEED, MONTHS_PER_YEAR, SMALL_EPSILON
 from utils import _generate_seed_from_timestamp
 
 
@@ -63,6 +64,32 @@ def stream_payment_start_month_index(
     )
 
 
+def stream_payment_end_month_index(
+    current_age: float,
+    working_months: int,
+    start_at_age: float,
+    duration_years: Optional[int],
+) -> Optional[int]:
+    """
+    Exclusive retirement-month index at which a fixed-term stream stops paying.
+
+    The term runs ``duration_years`` from ``start_at_age`` (eligibility), so a
+    fixed-term stream keeps its real-world end date instead of sliding with a
+    deferred retirement. ``None`` pays indefinitely. A result at or below the
+    payment start month means the term expired before retirement began.
+    """
+    if duration_years is None:
+        return None
+    end_age = float(start_at_age) + duration_years
+    return int(
+        math.ceil(
+            (end_age - retirement_age(current_age, working_months))
+            * MONTHS_PER_YEAR
+            - SMALL_EPSILON
+        )
+    )
+
+
 def stream_is_lump_sum(stream) -> bool:
     """True for one-time inheritance-style streams."""
     return getattr(stream, "kind", "monthly") == "lump_sum"
@@ -95,6 +122,32 @@ def stream_event_month_from_t0(
     return int(math.ceil(years * MONTHS_PER_YEAR - SMALL_EPSILON))
 
 
+def stream_retirement_payment_window(
+    current_age: float, working_months: int, stream
+) -> Optional[Tuple[int, Optional[int]]]:
+    """
+    Retirement-month payment window ``[start, end)`` for a monthly stream.
+
+    ``end`` is ``None`` for indefinite streams. Returns ``None`` when the stream
+    never pays: no configured cashflow, or a fixed term that already expired by
+    the time retirement begins.
+    """
+    if stream_is_lump_sum(stream) or not stream_has_cashflow(stream):
+        return None
+    start_month = stream_payment_start_month_index(
+        current_age, working_months, stream.start_at_age
+    )
+    end_month = stream_payment_end_month_index(
+        current_age,
+        working_months,
+        stream.start_at_age,
+        stream.duration_years,
+    )
+    if end_month is not None and end_month <= start_month:
+        return None
+    return start_month, end_month
+
+
 def stream_marker_year_from_t0(
     current_age: float, working_months: int, stream
 ) -> Optional[float]:
@@ -106,10 +159,12 @@ def stream_marker_year_from_t0(
         if event_month is None:
             return None
         return event_month / MONTHS_PER_YEAR
-    pay_start = stream_payment_start_month_index(
-        current_age, working_months, stream.start_at_age
+    window = stream_retirement_payment_window(
+        current_age, working_months, stream
     )
-    return (working_months + pay_start) / MONTHS_PER_YEAR
+    if window is None:
+        return None
+    return (working_months + window[0]) / MONTHS_PER_YEAR
 
 
 def age_at_retirement_year(
@@ -172,6 +227,27 @@ def trajectory_time_points(
     return points
 
 
+# One simulator per worker process, installed by the pool initializer so that
+# individual tasks carry only (working_months, path_seed) instead of re-pickling
+# the whole simulator for every path.
+_WORKER_SIMULATOR: Optional["RetirementMonteCarloSimulator"] = None
+
+
+def _init_path_worker(simulator: "RetirementMonteCarloSimulator") -> None:
+    """Install the parent's simulator snapshot in this worker process."""
+    global _WORKER_SIMULATOR
+    _WORKER_SIMULATOR = simulator
+
+
+def _run_path_in_worker(
+    working_months: int, path_seed: int
+) -> Dict[str, Union[float, List[float]]]:
+    """Pool task body. Path results depend only on immutable simulator state."""
+    if _WORKER_SIMULATOR is None:
+        raise RuntimeError("Worker pool was not initialized with a simulator.")
+    return _WORKER_SIMULATOR._run_single_simulation_path(working_months, path_seed)
+
+
 class RetirementMonteCarloSimulator:
     """
     A Monte Carlo simulator for retirement planning.
@@ -179,14 +255,19 @@ class RetirementMonteCarloSimulator:
     Simulates portfolio performance over a working accumulation phase and a retirement
     decumulation phase, taking into account inflation, taxes, contributions, expenses,
     and other variables.
+
+    Holds a reusable worker pool when ``num_processes`` exceeds 1. Call ``close()``
+    (or use the simulator as a context manager) to release those processes.
     """
 
     def __init__(self, params_model: Config, main_seed_override: Optional[int] = None):
         self.params_model = params_model.model_copy(deep=True)
 
         if main_seed_override is not None:
-            if main_seed_override < 0:
-                raise ValueError("main_seed_override must be nonnegative.")
+            if not 0 <= main_seed_override <= MAX_SEED:
+                raise ValueError(
+                    f"main_seed_override must be between 0 and {MAX_SEED}."
+                )
             self.main_seed = main_seed_override
         elif self.params_model.seed is not None:
             self.main_seed = self.params_model.seed
@@ -218,6 +299,10 @@ class RetirementMonteCarloSimulator:
         # including the singular perfect-correlation endpoints.
         self._equity_inflation_rho = p.equity_inflation_correlation
 
+        # Lazily created and reused across batches; see _worker_pool.
+        self._pool: Optional[multiprocessing.pool.Pool] = None
+        self._pool_procs: Optional[int] = None
+
         logger.info(
             f"Simulator initialized for scenario '{self.params_model.Nickname}' "
             f"with main seed: {self.main_seed}"
@@ -246,6 +331,51 @@ class RetirementMonteCarloSimulator:
                 int(c.generate_state(1)[0]) for c in children
             ]
         return self._path_seed_cache[cache_key]
+
+    def __getstate__(self) -> dict:
+        """Worker copies never own a pool, and pools are not picklable anyway."""
+        state = self.__dict__.copy()
+        state["_pool"] = None
+        state["_pool_procs"] = None
+        return state
+
+    def _worker_pool(self, num_procs: int) -> "multiprocessing.pool.Pool":
+        """
+        Reuse a single pool across batches.
+
+        The search evaluates dozens of working-month candidates, and on ``spawn``
+        platforms every fresh pool re-imports numpy/pandas in each worker. Creating
+        the pool once amortises that over the whole run. Worker state derives only
+        from ``params_model`` and the log parameters fixed in ``__init__``, so the
+        snapshot handed to the initializer stays valid for the simulator's life.
+        """
+        if self._pool is not None and self._pool_procs != num_procs:
+            self.close()
+        if self._pool is None:
+            self._pool = multiprocessing.Pool(
+                processes=num_procs,
+                initializer=_init_path_worker,
+                initargs=(self,),
+            )
+            self._pool_procs = num_procs
+        return self._pool
+
+    def close(self) -> None:
+        """Release worker processes. Safe to call repeatedly."""
+        pool, self._pool, self._pool_procs = self._pool, None, None
+        if pool is None:
+            return
+        try:
+            pool.terminate()
+            pool.join()
+        except Exception as e:  # pragma: no cover - teardown must not mask results
+            logger.warning(f"Error shutting down worker pool: {e}")
+
+    def __enter__(self) -> "RetirementMonteCarloSimulator":
+        return self
+
+    def __exit__(self, *_exc_info) -> None:
+        self.close()
 
     def _calculate_withdrawal_and_update(
         self,
@@ -280,7 +410,7 @@ class RetirementMonteCarloSimulator:
         )
 
         fraction_sold = min(1.0, gross_withdrawal / bal_inv)
-        basis_removed = min(cb_inv, cb_inv * fraction_sold)
+        basis_removed = cb_inv * fraction_sold
         taxable_gain = max(0.0, gross_withdrawal - basis_removed)
         tax_paid = (
             taxable_gain * real_tax_rate
@@ -623,8 +753,9 @@ class RetirementMonteCarloSimulator:
         for m_idx in range(1, working_months + 1):
             if (m_idx - 1) % MONTHS_PER_YEAR == 0 and m_idx > 1:
                 # Start of a new contribution year.
-                if p.contribution_growth_rate_annual > 0:
-                    current_monthly_contribution *= 1 + p.contribution_growth_rate_annual
+                current_monthly_contribution *= (
+                    1 + p.contribution_growth_rate_annual
+                )
 
             z_eq, z_inf, z_prem = shocks[shock_idx]
             shock_idx += 1
@@ -725,33 +856,25 @@ class RetirementMonteCarloSimulator:
             # the preceding full-year sample.
             yearly_trajectory.append(balance_at_retirement_start)
             trajectory_price_levels.append(inflation_at_retirement)
-        elif working_months == 0 and len(yearly_trajectory) == 0:
-            yearly_trajectory.append(p.initial_balance)
-            trajectory_price_levels.append(1.0)
 
         # Convert stream age dates to retirement-month indices. This honors fractional
         # retirement ages and starts each stream on the first monthly payment date at
-        # or after start_at_age. Duration is then exactly N * 12 payments.
+        # or after start_at_age. The term is anchored to start_at_age, so deferring
+        # retirement shortens the paid window rather than extending it.
         # Lump sums are scheduled from T=0 (including the working phase) above.
         path_specific_other_income_streams_details: List[dict] = []
         for income_config in p.other_income_streams:
-            if stream_is_lump_sum(income_config):
+            window = stream_retirement_payment_window(
+                p.current_age, working_months, income_config
+            )
+            if window is None:
                 continue
-            start_month = stream_payment_start_month_index(
-                p.current_age,
-                working_months,
-                income_config.start_at_age,
-            )
-            duration_months = (
-                None
-                if income_config.duration_years is None
-                else income_config.duration_years * MONTHS_PER_YEAR
-            )
+            start_month, end_month = window
             path_specific_other_income_streams_details.append(
                 {
                     "config": income_config,
                     "start_month": start_month,
-                    "duration_months": duration_months,
+                    "end_month": end_month,
                     "nominal_fixed_monthly_amount": None,
                 }
             )
@@ -785,10 +908,9 @@ class RetirementMonteCarloSimulator:
                 net_other_monthly_income = 0.0
                 for stream_detail in path_specific_other_income_streams_details:
                     start_month = stream_detail["start_month"]
-                    duration_months = stream_detail["duration_months"]
+                    end_month = stream_detail["end_month"]
                     is_active = retirement_month_index >= start_month and (
-                        duration_months is None
-                        or retirement_month_index < start_month + duration_months
+                        end_month is None or retirement_month_index < end_month
                     )
                     if not is_active:
                         continue
@@ -1157,16 +1279,20 @@ class RetirementMonteCarloSimulator:
                 f"{num_procs_to_use} processes for {working_months} working months."
             )
             args_for_starmap = [(working_months, seed) for seed in path_seeds]
+            # Batch tasks so per-path IPC does not dominate: a single path is only
+            # a few milliseconds of work.
+            chunksize = max(1, num_simulations // (4 * num_procs_to_use))
             try:
-                with multiprocessing.Pool(processes=num_procs_to_use) as pool:
-                    all_results_list = pool.starmap(
-                        self._run_single_simulation_path, args_for_starmap
-                    )
+                pool = self._worker_pool(num_procs_to_use)
+                all_results_list = pool.starmap(
+                    _run_path_in_worker, args_for_starmap, chunksize=chunksize
+                )
             except Exception as e:
                 logger.error(
                     f"Multiprocessing pool error: {e}. Falling back to sequential execution.",
                     exc_info=True,
                 )
+                self.close()
                 all_results_list = [
                     self._run_single_simulation_path(working_months, seed)
                     for seed in path_seeds
@@ -1308,8 +1434,13 @@ class RetirementMonteCarloSimulator:
 
         Uses coarse bracketing and bisection, then densely verifies only a narrow
         band around the transition (local Monte Carlo dips). Distant early months
-        that are already clear misses are not re-scanned. The result remains a
-        Monte Carlo estimate; an independent larger final run may differ.
+        that are already clear misses are not re-scanned. An earlier month is only
+        accepted when it and every later month in the verified band cleared the
+        target, so an isolated lucky probe cannot pull the estimate forward.
+
+        The result remains a Monte Carlo estimate. The bracket itself is drawn from
+        noisy probabilities, so an independent larger final run can still land
+        slightly below target; raise ``num_simulations_search`` to shrink that gap.
 
         Uses the search seed stream with common random numbers across candidates.
 
@@ -1340,6 +1471,7 @@ class RetirementMonteCarloSimulator:
         highest_prob_if_target_not_met = -1.0
         lo = starting_working_months
         hi: Optional[int] = None
+        best_prob = -1.0
 
         def _test(months: int) -> float:
             nonlocal search_iteration, highest_prob_if_target_not_met
@@ -1506,17 +1638,20 @@ class RetirementMonteCarloSimulator:
         for month in range(verification_start, best + 1):
             _test(month)
 
-        qualifying_months = [
-            month
-            for month, probability in probability_cache.items()
-            if (
-                starting_working_months <= month <= best
-                and probability >= target_probability_pct
-            )
-        ]
-        if qualifying_months:
-            best = min(qualifying_months)
-            best_prob = probability_cache[best]
+        # Accept an earlier month only if it *and* every later month up to `best`
+        # cleared the target. Taking the plain minimum over the band would accept a
+        # single probe that drew favourable noise, recommending a date the
+        # surrounding months contradict.
+        earliest = best
+        month = best - 1
+        while month >= verification_start:
+            probability = probability_cache.get(month)
+            if probability is None or probability < target_probability_pct:
+                break
+            earliest = month
+            month -= 1
+        best = earliest
+        best_prob = probability_cache[best]
 
         if verbose:
             logger.info(

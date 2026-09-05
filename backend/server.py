@@ -79,6 +79,13 @@ class RuinHistogramData(BaseModel):
 
     years_to_ruin: List[float]
     failure_count: int
+    pre_retirement_failures: int = Field(
+        0,
+        description=(
+            "Failures that occurred during accumulation, so they have no "
+            "years-into-retirement value and are excluded from years_to_ruin."
+        ),
+    )
     total_paths: int
 
 
@@ -186,37 +193,37 @@ def _run_simulation(
     working_months_override: Optional[int] = None,
 ) -> dict:
     """Heavy, synchronous work -- called via ``asyncio.to_thread``."""
-    simulator = RetirementMonteCarloSimulator(config)
-    search_curve: List[dict] = []
+    with RetirementMonteCarloSimulator(config) as simulator:
+        search_curve: List[dict] = []
 
-    if working_months_override is not None:
-        required_w_months = working_months_override
-        logger.info(
-            f"Using working-months override: {required_w_months} "
-            f"({required_w_months / MONTHS_PER_YEAR:.1f} yrs)"
-        )
-    else:
-        logger.info(
-            f"Estimating required working months for '{config.Nickname}'"
-        )
-        required_w_months, achieved_prob, search_curve = (
-            simulator.find_minimum_working_months(verbose=True)
-        )
-        if required_w_months == -1:
-            raise ValueError(
-                f"Target probability of {config.target_probability:.2f}% could not be "
-                f"met. Highest achieved: {achieved_prob:.2f}%"
+        if working_months_override is not None:
+            required_w_months = working_months_override
+            logger.info(
+                f"Using working-months override: {required_w_months} "
+                f"({required_w_months / MONTHS_PER_YEAR:.1f} yrs)"
             )
+        else:
+            logger.info(
+                f"Estimating required working months for '{config.Nickname}'"
+            )
+            required_w_months, achieved_prob, search_curve = (
+                simulator.find_minimum_working_months(verbose=True)
+            )
+            if required_w_months == -1:
+                raise ValueError(
+                    f"Target probability of {config.target_probability:.2f}% could not be "
+                    f"met. Highest achieved: {achieved_prob:.2f}%"
+                )
 
-    logger.info(
-        f"Running final simulation for '{config.Nickname}' "
-        f"({config.num_simulations_main} sims, {required_w_months} working months)"
-    )
+        logger.info(
+            f"Running final simulation for '{config.Nickname}' "
+            f"({config.num_simulations_main} sims, {required_w_months} working months)"
+        )
 
-    simulator.use_final_seeds()
-    return _build_result(
-        config, simulator, required_w_months, search_curve=search_curve
-    )
+        simulator.use_final_seeds()
+        return _build_result(
+            config, simulator, required_w_months, search_curve=search_curve
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -291,64 +298,65 @@ async def simulate_stream(body: SimulationRequest):
 
         def _run():
             try:
-                simulator = RetirementMonteCarloSimulator(config)
+                with RetirementMonteCarloSimulator(config) as simulator:
+                    if body.working_months_override is not None:
+                        required_w_months = body.working_months_override
+                        search_curve: List[dict] = []
+                        _emit({
+                            "type": "phase",
+                            "phase": "final_sim",
+                            "message": f"Using override: {required_w_months} months",
+                        })
+                    else:
+                        _emit({
+                            "type": "phase",
+                            "phase": "search",
+                            "message": "Estimating required working months\u2026",
+                        })
+                        required_w_months, achieved_prob, search_curve = (
+                            simulator.find_minimum_working_months(
+                                verbose=True,
+                                progress_callback=_emit,
+                            )
+                        )
+                        if required_w_months == -1:
+                            _emit({
+                                "type": "error",
+                                "message": (
+                                    f"Target {config.target_probability:.1f}% not met. "
+                                    f"Highest: {achieved_prob:.1f}%"
+                                ),
+                            })
+                            return
+                        _emit({
+                            "type": "search_complete",
+                            "working_months": required_w_months,
+                            "working_years": round(
+                                required_w_months / MONTHS_PER_YEAR, 1
+                            ),
+                            "probability": round(achieved_prob, 2),
+                        })
 
-                if body.working_months_override is not None:
-                    required_w_months = body.working_months_override
-                    search_curve: List[dict] = []
                     _emit({
                         "type": "phase",
                         "phase": "final_sim",
-                        "message": f"Using override: {required_w_months} months",
+                        "message": (
+                            f"Running {config.num_simulations_main} final simulations "
+                            f"with {required_w_months} working months\u2026"
+                        ),
                     })
-                else:
-                    _emit({
-                        "type": "phase",
-                        "phase": "search",
-                        "message": "Estimating required working months\u2026",
-                    })
-                    required_w_months, achieved_prob, search_curve = (
-                        simulator.find_minimum_working_months(
-                            verbose=True,
-                            progress_callback=_emit,
-                        )
+
+                    simulator.use_final_seeds()
+                    result = _build_result(
+                        config,
+                        simulator,
+                        required_w_months,
+                        search_curve=search_curve,
                     )
-                    if required_w_months == -1:
-                        _emit({
-                            "type": "error",
-                            "message": (
-                                f"Target {config.target_probability:.1f}% not met. "
-                                f"Highest: {achieved_prob:.1f}%"
-                            ),
-                        })
-                        return
-                    _emit({
-                        "type": "search_complete",
-                        "working_months": required_w_months,
-                        "working_years": round(required_w_months / MONTHS_PER_YEAR, 1),
-                        "probability": round(achieved_prob, 2),
-                    })
-
-                _emit({
-                    "type": "phase",
-                    "phase": "final_sim",
-                    "message": (
-                        f"Running {config.num_simulations_main} final simulations "
-                        f"with {required_w_months} working months\u2026"
-                    ),
-                })
-
-                simulator.use_final_seeds()
-                result = _build_result(
-                    config,
-                    simulator,
-                    required_w_months,
-                    search_curve=search_curve,
-                )
-                validated_result = SimulationResponse.model_validate(
-                    result
-                ).model_dump(mode="json")
-                _emit({"type": "result", "data": validated_result})
+                    validated_result = SimulationResponse.model_validate(
+                        result
+                    ).model_dump(mode="json")
+                    _emit({"type": "result", "data": validated_result})
 
             except Exception as exc:
                 _emit({"type": "error", "message": str(exc)})

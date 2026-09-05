@@ -11,9 +11,9 @@ Includes a **FastAPI backend** and **React frontend** for interactive simulation
 * **Dual-asset portfolio** — Equity (Inv1) + inflation-linked safer asset (Inv2), with rebalancing and tax on sales/gains.
 * **Lognormal returns** — Arithmetic mean/vol in config; converted so \(E[\text{annual gross}] = 1 + \text{mean}\). Optional equity–inflation correlation across the full `[-1, 1]` range.
 * **Monthly inflation accrual** — Price level compounds monthly (no full-year bump on partial years).
-* **Age-based other income** — Pensions, Social Security, rent, etc. via `current_age` + `start_at_age`. Lump-sum inheritances are received at a given age (including during the working years) and invested after tax.
+* **Age-based other income** — Pensions, Social Security, rent, etc. via `current_age` + `start_at_age`. Fixed terms are anchored to `start_at_age`, so a lease or annuity keeps its real-world end date when you defer retirement. Lump-sum inheritances are received at a given age (including during the working years) and invested after tax.
 * **Success = funded spending** — A path succeeds if every retirement year’s expenses are covered by portfolio withdrawals and/or after-tax other income. Ending at \$0 is allowed when income alone covers spending.
-* **Verified bracket search** — Brackets and bisects the transition, then checks every month in the statistically plausible target region to handle locally non-monotone Monte Carlo estimates. Search and final runs use independent seed streams.
+* **Verified bracket search** — Brackets and bisects the transition, then checks every month in the statistically plausible target region and requires a sustained pass, so an isolated lucky probe cannot pull the recommended date earlier. Search and final runs use independent seed streams.
 * **Web UI** — Form + JSON config editor, dark mode, field tip balloons, live SSE progress, trajectory bands with numbered timeline markers, final-balance histogram.
 * **REST API** — FastAPI with Swagger at `/docs`.
 * **CLI** — PNG plots and detailed logs.
@@ -29,7 +29,6 @@ Includes a **FastAPI backend** and **React frontend** for interactive simulation
 ```
 monte_carlo_retirement/
 ├── config.json            # Default scenario
-├── jorge.json             # Example scenario
 ├── pyproject.toml
 ├── tests/                 # Regression tests (pytest)
 ├── backend/
@@ -37,6 +36,7 @@ monte_carlo_retirement/
 │   ├── server.py          # FastAPI entry point
 │   ├── config.py          # Pydantic models & validation
 │   ├── simulation.py      # Core Monte Carlo engine
+│   ├── results.py         # Result assembly & results JSON
 │   ├── plotting.py        # Matplotlib (CLI)
 │   ├── utils.py
 │   └── constants.py
@@ -45,12 +45,17 @@ monte_carlo_retirement/
     ├── vite.config.js     # Dev proxy → :8080
     └── src/
         ├── App.jsx
-        ├── theme.js       # Light/dark theme
+        ├── main.jsx
         ├── api.js
+        ├── download.js    # Blob download helper
+        ├── theme.js       # Light/dark theme
         └── components/
             ├── ConfigEditor.jsx
             ├── SummaryCard.jsx
             ├── TrajectoryChart.jsx
+            ├── WithdrawalRateChart.jsx
+            ├── SearchCurveChart.jsx
+            ├── RuinHistogramChart.jsx
             ├── HistogramChart.jsx
             └── SimulationProgress.jsx
 ```
@@ -119,7 +124,9 @@ with each withdrawal inflation-adjusted back to retirement-date dollars. This is
 \max(\text{retirement age},\ \texttt{start\_at\_age})
 \]
 
-Payments start on the first monthly payment date at or after that age. Duration is counted in months from payment start (`duration_years × 12`). Indexed streams track the simulated monthly price level from T=0; non-indexed streams lock their nominal amount on the first payment date.
+Payments start on the first monthly payment date at or after that age. Indexed streams track the simulated monthly price level from T=0; non-indexed streams lock their nominal amount on the first payment date.
+
+`duration_years` is a **fixed term anchored to `start_at_age`**, so payments stop at `start_at_age + duration_years` no matter when you retire. A 35-year lease from age 40 always ends at age 75: retiring at 59 collects 16 years of it, retiring at 65 collects 10, and a term that already expired during the working years pays nothing at all (and draws no timeline marker — the run logs a warning instead). Deferring retirement never extends a fixed-term stream.
 
 **Lump-sum** streams (`kind: "lump_sum"`, e.g. an inheritance) are received at `start_at_age` even if that is still during the working phase. The after-tax amount is deposited into the portfolio (and in retirement it first offsets that month’s spending). Indexed lump sums grow with the price level until receipt; non-indexed lump sums pay the T=0 nominal. An age already in the past is ignored (put it in `initial_balance`).
 
@@ -130,9 +137,10 @@ Payments start on the first monthly payment date at or after that age. Duration 
 1. Coarse bracket (stepping working months until target probability is met).
 2. Bisection to locate the transition.
 3. Month-by-month verification in a **narrow band** around that transition (about 12 months below the last miss, and not earlier than the latest *clear* miss). The noise margin is a 3-sigma binomial SE at the target rate — so a 99% target with 200 search sims uses ~2pp, not an ~11pp worst-case band that used to re-scan from month 0.
-4. Final detailed run with `num_simulations_main` on an independent seed stream.
+4. An earlier month is accepted only on a **sustained pass**: it and every later month in the verified band must clear the target. Taking the plain minimum over the band would accept a single probe that drew favourable noise, recommending a date the surrounding months contradict.
+5. Final detailed run with `num_simulations_main` on an independent seed stream.
 
-The selected working period is an **estimate**, not a mathematical guarantee: the independent final run can differ, especially with a small `num_simulations_search`.
+The selected working period is an **estimate**, not a mathematical guarantee. The search stops at the first month whose noisy estimate reaches the target, so the accepted month sits right at the acceptance boundary and the independent final run can land either side of it. Measured on the shipped config across six seeds, final-run success averaged 96.7% against a 97.0% target, with a per-seed spread of roughly ±1.3pp. Raise `num_simulations_search` (and `num_simulations_main`) to tighten both the bias and the spread.
 
 -----
 
@@ -171,7 +179,7 @@ Interactive docs: `http://localhost:8080/docs`.
 | `trajectory_real` | Same structure in today’s purchasing power (÷ cumulative inflation) |
 | `withdrawal_rate` | Real annual withdrawal-rate percentiles, observation counts, and total paths. Later years are conditional on paths that funded the complete year |
 | `search_curve` | Search probes `{ points, target_probability, selected_working_months }` |
-| `ruin_histogram` | `years_to_ruin` for failed paths, plus failure/total counts |
+| `ruin_histogram` | `years_to_ruin` for paths that failed during retirement, plus `failure_count`, `pre_retirement_failures` (accumulation-phase failures, excluded from `years_to_ruin`), and `total_paths` |
 | `histogram` | Aligned `final_balances`, `start_balances`, and `success_flags`; successful $0 outcomes remain in the cohort |
 | `reference_lines` | `{ name, year }` markers (retirement start, income streams); years are from T=0 on the trajectory grid |
 
@@ -259,8 +267,8 @@ Accrues **monthly**. Retirement expenses and indexed income are priced from the 
 | `num_simulations_main` | Integer | Paths in the final run (e.g. 1000+; 10000+ for production). |
 | `num_simulations_search` | Integer | Paths per search probe (bracket + bisection). Small values make the chosen months noisier vs the final run. |
 | `starting_working_months_search` | Integer | Where the search starts (`0` = today). |
-| `seed` | Nonnegative integer / `null` | Reproducibility; `null` = random. Search and final use separate streams. |
-| `num_processes` | Integer / `null` | Parallel workers; `null` or `1` = sequential. |
+| `seed` | Integer `0`–`4294967295` / `null` | Reproducibility; `null` = random. Search and final use separate streams. Capped at 2^32−1, the largest seed numpy's legacy generator accepts. |
+| `num_processes` | Integer / `null` | Parallel workers; `null` or `1` = sequential. One pool is created per run and reused across every search probe, so this is a real speedup (on an 8-core Windows box, 5 batches of 300 paths took 14.2s sequential, 8.7s at 2, 7.0s at 4, and 6.6s at 8). Don't exceed your physical core count. |
 
 ### 7. Other income streams
 
@@ -298,7 +306,7 @@ Inheritance / lump-sum example:
 | `monthly_amount_today` | Float | Monthly amount in T=0 real terms (`kind: monthly`). |
 | `lump_sum_today` | Float | One-time amount in T=0 real terms (`kind: lump_sum`). |
 | `start_at_age` | Float | Age when the stream becomes eligible (lump sums: age received). |
-| `duration_years` | Integer / `null` | Years of monthly payments after they begin; `null` = indefinite. Ignored for lump sums. |
+| `duration_years` | Integer / `null` | Fixed term in years measured from `start_at_age`, so payments stop at `start_at_age + duration_years` regardless of the retirement date; `null` = indefinite. Ignored for lump sums. |
 | `inflation_indexed` | Boolean | Monthly: `true` tracks inflation from T=0; `false` locks nominal at first payment. Lump sum: `true` inflates until receipt; `false` pays the T=0 nominal. |
 | `tax_rate` | Float | Flat tax on this stream (`0`–`1`). |
 
@@ -329,5 +337,6 @@ Inheritance / lump-sum example:
 
 * Equity volatility in sample configs may be intentionally low for experimentation; raise toward ~15% for more realistic sequence risk.
 * Spending is modeled as constant real `monthly_expenses` (no healthcare ramp or spending smile).
+* **Expenses are real, contributions are nominal.** `monthly_expenses` is repriced every month by the simulated price level, while `monthly_contribution` grows only by `contribution_growth_rate_annual`. If that rate is below your inflation mean, contributions shrink in real terms — the shipped config's 4% growth against 6.2% mean inflation loses about 2% of purchasing power per year. Set `contribution_growth_rate_annual` to at least `inflation_rate_mean` to hold savings constant in today's dollars.
 * Other-income tax is a flat rate, not progressive brackets. Surplus after-tax income (including inheritances) is invested at the target allocation.
 * Prefer a larger `num_simulations_search` if the final-run success rate often undershoots the search result.

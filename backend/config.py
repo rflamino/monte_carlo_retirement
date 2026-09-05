@@ -4,6 +4,8 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, ValidationInfo
 from loguru import logger
 
+from constants import MAX_SEED
+
 
 class ConfigurationError(Exception):
     """Raised when the configuration file cannot be loaded or parsed."""
@@ -113,7 +115,15 @@ class Config(BaseModel):
     num_simulations_search: int = Field(..., gt=0)
     target_probability: float = Field(..., ge=0.0, le=100.0)
     starting_working_months_search: int = Field(..., ge=0)
-    seed: Optional[int] = Field(None, ge=0)
+    seed: Optional[int] = Field(
+        None,
+        ge=0,
+        le=MAX_SEED,
+        description=(
+            "Reproducibility seed. Capped so it stays a valid numpy RandomState "
+            "seed, which the trajectory sample-path draw requires."
+        ),
+    )
     num_processes: Optional[int] = Field(1, ge=1)
 
     other_income_streams: List[OtherIncomeStreamConfig] = Field(default_factory=list)

@@ -8,6 +8,7 @@ import RuinHistogramChart from './components/RuinHistogramChart'
 import HistogramChart from './components/HistogramChart'
 import SimulationProgress from './components/SimulationProgress'
 import { runSimulationStream } from './api'
+import { triggerDownload } from './download'
 import { applyTheme, getInitialTheme } from './theme'
 
 function downloadResultsJson(results, config) {
@@ -33,12 +34,7 @@ function downloadResultsJson(results, config) {
   const blob = new Blob([JSON.stringify(envelope, null, 2) + '\n'], {
     type: 'application/json',
   })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `ret_proj_${name || 'results'}_${stamp}_RESULTS.json`
-  a.click()
-  URL.revokeObjectURL(url)
+  triggerDownload(blob, `ret_proj_${name || 'results'}_${stamp}_RESULTS.json`)
 }
 
 export default function App() {

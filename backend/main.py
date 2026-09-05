@@ -70,8 +70,17 @@ def main():
 
     log_input_parameters(config)
 
-    simulator = RetirementMonteCarloSimulator(config)
+    with RetirementMonteCarloSimulator(config) as simulator:
+        _run_scenario(config, simulator, current_timestamp_str, log_filename)
 
+
+def _run_scenario(
+    config: Config,
+    simulator: RetirementMonteCarloSimulator,
+    current_timestamp_str: str,
+    log_filename: str,
+) -> None:
+    """Search, run the final simulation, then write logs, results JSON, and plots."""
     logger.info(
         f"--- Estimating Required Working Months for '{config.Nickname}' ---"
     )

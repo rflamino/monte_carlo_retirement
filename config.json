@@ -28,7 +28,7 @@
         "target_probability": 97.0, 
         "starting_working_months_search": 0, 
         "seed": null,
-        "num_processes": 8,
+        "num_processes": 4,
 
         "other_income_streams": [
             {

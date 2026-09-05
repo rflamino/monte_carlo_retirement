@@ -1,6 +1,12 @@
 export default function SimulationProgress({ phase, iterations }) {
   const latest = iterations.at(-1)
-  const pct = latest ? Math.min(100, (latest.probability / latest.target) * 100) : 0
+  // A 0% target is already met, so show a full bar rather than dividing by zero.
+  const pct =
+    latest && latest.target > 0
+      ? Math.min(100, (latest.probability / latest.target) * 100)
+      : latest
+        ? 100
+        : 0
 
   return (
     <div className="progress-panel">

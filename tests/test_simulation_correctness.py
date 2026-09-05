@@ -8,13 +8,15 @@ import numpy as np
 import pytest
 
 from config import Config, OtherIncomeStreamConfig
-from constants import MONTHS_PER_YEAR, SMALL_EPSILON
+from constants import MAX_SEED, MONTHS_PER_YEAR, SMALL_EPSILON
 from simulation import (
     RetirementMonteCarloSimulator,
     arithmetic_to_log_params,
     median_first_year_withdrawal_rate,
     stream_event_month_from_t0,
     stream_marker_year_from_t0,
+    stream_payment_end_month_index,
+    stream_retirement_payment_window,
     trajectory_time_points,
 )
 
@@ -178,10 +180,17 @@ def test_config_rejects_impossible_means_and_empty_search():
         _base_config(num_simulations_search=0)
     with pytest.raises(ValueError):
         _base_config(seed=-1)
+    # Oversized seeds used to pass validation and then silently break the
+    # trajectory sample-path draw, which needs a legacy RandomState seed.
+    with pytest.raises(ValueError):
+        _base_config(seed=MAX_SEED + 1)
+    assert _base_config(seed=MAX_SEED).seed == MAX_SEED
 
     valid = _base_config(seed=0)
     with pytest.raises(ValueError):
         RetirementMonteCarloSimulator(valid, main_seed_override=-1)
+    with pytest.raises(ValueError):
+        RetirementMonteCarloSimulator(valid, main_seed_override=MAX_SEED + 1)
 
 
 def test_perfect_equity_inflation_correlation_is_preserved():
@@ -195,6 +204,32 @@ def test_perfect_equity_inflation_correlation_is_preserved():
         _base_config(equity_inflation_correlation=-1.0)
     )._draw_shock_path(100, path_seed=4)
     assert negative[:, 1] == pytest.approx(-negative[:, 0])
+
+
+def test_parallel_execution_matches_sequential_and_reuses_pool():
+    """Worker processes must reproduce sequential results from one reused pool."""
+    import pandas as pd
+
+    with RetirementMonteCarloSimulator(
+        _base_config(retirement_years=5, seed=17)
+    ) as sequential:
+        expected, *_ = sequential.run_monte_carlo_simulations(24, 8)
+
+    parallel = RetirementMonteCarloSimulator(
+        _base_config(retirement_years=5, seed=17, num_processes=2)
+    )
+    with parallel:
+        first, *_ = parallel.run_monte_carlo_simulations(24, 8)
+        pool_after_first = parallel._pool
+        assert pool_after_first is not None
+        assert parallel._pool_procs == 2
+        # A second batch (as the search does) must not rebuild the pool.
+        second, *_ = parallel.run_monte_carlo_simulations(24, 8)
+        assert parallel._pool is pool_after_first
+    assert parallel._pool is None
+
+    pd.testing.assert_frame_equal(first, expected)
+    pd.testing.assert_frame_equal(second, expected)
 
 
 def test_allocation_weights_conserve_every_dollar():
@@ -295,8 +330,8 @@ def test_bisection_finds_true_minimum():
     assert all("working_months" in p and "probability" in p for p in curve)
 
 
-def test_search_verification_handles_non_monotone_probabilities():
-    """A local earlier pass near the transition is found despite a short dip."""
+def test_search_rejects_isolated_lucky_probe():
+    """An isolated month that barely clears the target must not pull the estimate early."""
     import pandas as pd
 
     config = _base_config(
@@ -308,8 +343,8 @@ def test_search_verification_handles_non_monotone_probabilities():
     sim = RetirementMonteCarloSimulator(config)
 
     def fake_run(working_months: int, num_simulations: int):
-        # Bisect lands near 24. Month 20 already clears the target, then 21–23
-        # dip below it — verification must catch 20 inside the local pad.
+        # Bisect lands on 24. Month 20 barely clears the target, but 21–23 fall
+        # back below it, so 20 is noise rather than a genuine earlier pass.
         if working_months == 20:
             success_count = 201  # 50.25%
         elif working_months >= 24:
@@ -332,8 +367,44 @@ def test_search_verification_handles_non_monotone_probabilities():
 
     sim.run_monte_carlo_simulations = fake_run  # type: ignore[method-assign]
     months, probability, _ = sim.find_minimum_working_months(verbose=False)
+    assert months == 24
+    assert probability == pytest.approx(53.25)
+
+
+def test_search_accepts_sustained_earlier_pass():
+    """A run of months that all clear the target does move the estimate earlier."""
+    import pandas as pd
+
+    config = _base_config(
+        target_probability=50.0,
+        starting_working_months_search=0,
+        num_simulations_search=400,
+        seed=0,
+    )
+    sim = RetirementMonteCarloSimulator(config)
+
+    def fake_run(working_months: int, num_simulations: int):
+        # Bisect lands on 24, but every month from 20 up also clears the target,
+        # so the transition genuinely sits at 20.
+        success_count = 213 if working_months >= 20 else 199
+        flags = [True] * success_count + [False] * (
+            num_simulations - success_count
+        )
+        df = pd.DataFrame(
+            {
+                "Start Balance": [100.0] * num_simulations,
+                "Final Balance": [1.0 if ok else 0.0 for ok in flags],
+                "Success": flags,
+                "First Year Gross Withdrawal": [1.0] * num_simulations,
+                "Inflation At Retirement": [1.0] * num_simulations,
+            }
+        )
+        return df, None, None, None, None, None, None
+
+    sim.run_monte_carlo_simulations = fake_run  # type: ignore[method-assign]
+    months, probability, _ = sim.find_minimum_working_months(verbose=False)
     assert months == 20
-    assert probability == pytest.approx(50.25)
+    assert probability == pytest.approx(53.25)
 
 
 def test_search_verification_skips_clear_early_misses():
@@ -604,6 +675,112 @@ def test_surplus_monthly_income_is_invested():
     assert result["Success"] is True
     assert result["Final Balance"] == pytest.approx(12_000.0)
     assert result["First Year Gross Withdrawal"] == pytest.approx(0.0)
+
+
+def _fixed_term_config(**overrides) -> Config:
+    """Deterministic scenario whose final balance equals total income received."""
+    return _deterministic_config(
+        initial_balance=0.0,
+        monthly_expenses=0.0,
+        **overrides,
+    )
+
+
+def test_fixed_term_end_month_is_anchored_to_eligibility_age():
+    """The term runs from start_at_age, so deferring retirement cannot extend it."""
+    # Eligible at 40 for 35 years ends at age 75 = 16 years after retiring at 59.
+    assert stream_payment_end_month_index(40.0, 228, 40.0, 35) == 16 * MONTHS_PER_YEAR
+    # Retiring a year later only shortens the paid window; the end age stays 75.
+    assert stream_payment_end_month_index(40.0, 240, 40.0, 35) == 15 * MONTHS_PER_YEAR
+    # Indefinite streams have no end month.
+    assert stream_payment_end_month_index(40.0, 240, 65.0, None) is None
+    # Eligible after retirement: month 60 start + 10 years, as before this change.
+    assert stream_payment_end_month_index(40.0, 240, 65.0, 10) == 180
+
+
+def test_fixed_term_stream_ends_at_same_age_whenever_you_retire():
+    """A 5-year term from age 60 stops at 65 whether you retire at 60 or at 62."""
+
+    def _final_balance(working_months: int) -> float:
+        config = _fixed_term_config(
+            current_age=60.0,
+            retirement_years=10,
+            other_income_streams=[
+                {
+                    "name": "Lease",
+                    "monthly_amount_today": 1_000.0,
+                    "start_at_age": 60.0,
+                    "duration_years": 5,
+                    "inflation_indexed": True,
+                    "tax_rate": 0.0,
+                }
+            ],
+            seed=1,
+        )
+        result = RetirementMonteCarloSimulator(config)._run_single_simulation_path(
+            working_months=working_months, path_seed=1
+        )
+        return result["Final Balance"]
+
+    # Retire at 60: all 60 monthly payments from age 60 to 65.
+    assert _final_balance(0) == pytest.approx(60_000.0)
+    # Retire at 62: only the 36 payments left before age 65, not a fresh 5 years.
+    assert _final_balance(24) == pytest.approx(36_000.0)
+
+
+def test_fixed_term_stream_expiring_before_retirement_pays_nothing():
+    """A term that ran out during the working years contributes no income."""
+    config = _fixed_term_config(
+        current_age=40.0,
+        retirement_years=10,
+        other_income_streams=[
+            {
+                "name": "Old lease",
+                "monthly_amount_today": 1_000.0,
+                "start_at_age": 40.0,
+                "duration_years": 10,  # ends at age 50; retirement starts at 60
+                "inflation_indexed": True,
+                "tax_rate": 0.0,
+            }
+        ],
+        seed=1,
+    )
+    stream = config.other_income_streams[0]
+    assert stream_retirement_payment_window(40.0, 240, stream) is None
+    # No cashflow means no misleading timeline marker either.
+    assert stream_marker_year_from_t0(40.0, 240, stream) is None
+
+    result = RetirementMonteCarloSimulator(config)._run_single_simulation_path(
+        working_months=240, path_seed=1
+    )
+    assert result["Final Balance"] == pytest.approx(0.0)
+
+
+def test_finite_pension_starting_after_retirement_is_unchanged():
+    """Eligibility after retirement still yields exactly duration_years * 12 payments."""
+    config = _fixed_term_config(
+        current_age=40.0,
+        retirement_years=20,
+        other_income_streams=[
+            {
+                "name": "Annuity",
+                "monthly_amount_today": 1_000.0,
+                "start_at_age": 65.0,
+                "duration_years": 10,
+                "inflation_indexed": True,
+                "tax_rate": 0.0,
+            }
+        ],
+        seed=1,
+    )
+    stream = config.other_income_streams[0]
+    # Retire at 60, eligible at 65: retirement months 60..179.
+    assert stream_retirement_payment_window(40.0, 240, stream) == (60, 180)
+
+    result = RetirementMonteCarloSimulator(config)._run_single_simulation_path(
+        working_months=240, path_seed=1
+    )
+    assert result["Final Balance"] == pytest.approx(120_000.0)
 
 
 def test_inheritance_during_retirement_is_invested():
@@ -1030,7 +1207,51 @@ def test_api_outcomes_keep_success_flags_and_zero_balance_median():
     assert result["histogram"]["success_flags"] == [True, True, False]
     assert result["ruin_histogram"]["failure_count"] == 1
     assert result["ruin_histogram"]["years_to_ruin"] == [0.5]
+    assert result["ruin_histogram"]["pre_retirement_failures"] == 0
     assert result["seed"] == 99
+
+
+def test_pre_retirement_failures_are_excluded_from_ruin_years():
+    """A zero years-to-ruin means accumulation broke, not the first retirement year."""
+    import pandas as pd
+    from server import SimulationResponse, _build_result
+
+    config = _base_config(
+        num_simulations_main=3,
+        retirement_years=1,
+        other_income_streams=[],
+    )
+    summary = pd.DataFrame(
+        {
+            "Start Balance": [100.0, 100.0, 100.0],
+            "Final Balance": [50.0, 0.0, 0.0],
+            "Success": [True, False, False],
+            # 0.0 == failed during accumulation; 0.5 == mid first retirement year.
+            "YearsToRuin": [float("nan"), 0.0, 0.5],
+            "First Year Gross Withdrawal": [10.0, 10.0, 10.0],
+            "First Year Real Gross Withdrawal": [10.0, 10.0, 10.0],
+            "Inflation At Retirement": [1.0, 1.0, 1.0],
+        }
+    )
+
+    class FakeSimulator:
+        main_seed = 7
+
+        def run_monte_carlo_simulations(self, **_kwargs):
+            return summary, None, None, None, None, None, None
+
+    result = _build_result(
+        config,
+        FakeSimulator(),  # type: ignore[arg-type]
+        required_w_months=12,
+        search_curve=[],
+    )
+    SimulationResponse.model_validate(result)
+
+    ruin = result["ruin_histogram"]
+    assert ruin["failure_count"] == 2
+    assert ruin["pre_retirement_failures"] == 1
+    assert ruin["years_to_ruin"] == [0.5]
 
 
 def test_api_preserves_exact_fractional_timeline():

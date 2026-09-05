@@ -15,7 +15,10 @@ from constants import MONTHS_PER_YEAR, SMALL_EPSILON
 from simulation import (
     median_first_year_withdrawal_rate,
     retirement_age,
+    stream_has_cashflow,
+    stream_is_lump_sum,
     stream_marker_year_from_t0,
+    stream_retirement_payment_window,
     trajectory_time_points,
 )
 
@@ -124,6 +127,20 @@ def assemble_simulation_result(
         {"name": "Retirement Starts", "year": retirement_year_index}
     ]
     for stream in config.other_income_streams or []:
+        if (
+            not stream_is_lump_sum(stream)
+            and stream_has_cashflow(stream)
+            and stream_retirement_payment_window(
+                config.current_age, required_w_months, stream
+            )
+            is None
+        ):
+            logger.warning(
+                f"Income stream '{stream.name}' pays nothing: its {stream.duration_years}-year "
+                f"term from age {stream.start_at_age:g} ends at age "
+                f"{stream.start_at_age + stream.duration_years:g}, before retirement at age "
+                f"{ret_age:.1f}."
+            )
         start_yr = stream_marker_year_from_t0(
             config.current_age, required_w_months, stream
         )
@@ -166,9 +183,14 @@ def assemble_simulation_result(
     ruin_histogram = None
     if "YearsToRuin" in summary_df.columns:
         failed = summary_df.loc[~successful_mask, "YearsToRuin"].dropna()
+        # A zero means the path broke during accumulation (an unpayable annual tax
+        # bill), so it has no "years into retirement" and must not be binned as
+        # a first-retirement-year failure.
+        retirement_failures = failed[failed > SMALL_EPSILON]
         ruin_histogram = {
-            "years_to_ruin": [round(float(v), 1) for v in failed],
+            "years_to_ruin": [round(float(v), 1) for v in retirement_failures],
             "failure_count": int(len(failed)),
+            "pre_retirement_failures": int(len(failed) - len(retirement_failures)),
             "total_paths": int(len(summary_df)),
         }
 
