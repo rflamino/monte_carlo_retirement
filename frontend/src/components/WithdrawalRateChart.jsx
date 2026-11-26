@@ -10,7 +10,7 @@ import {
   ReferenceLine,
   ResponsiveContainer,
 } from 'recharts'
-import { cssVar } from '../theme'
+import { getChartPalette } from '../theme'
 
 const REF_LINE_COLORS_LIGHT = [
   '#15803d', '#7c3aed', '#c2410c', '#0e7490', '#be123c', '#4338ca',
@@ -55,26 +55,26 @@ function buildChartData(withdrawalRate) {
   })
 }
 
-function WrTooltip({ active, payload }) {
+function WrTooltip({ active, payload, palette }) {
   if (!active || !payload?.length) return null
   const d = payload[0]?.payload
   if (!d || d._p50 == null) return null
   return (
     <div className="chart-tooltip">
-      <p className="tooltip-title">Year {d.year}</p>
-      <p style={{ color: cssVar('--chart-p95', '#ef4444') }}>
+      <p className="tooltip-title">Year {Number(Number(d.year).toFixed(2))}</p>
+      <p style={{ color: palette.p95 }}>
         P95: {d._p95?.toFixed(2)}%
       </p>
-      <p style={{ color: cssVar('--chart-p75', '#3b82f6') }}>
+      <p style={{ color: palette.p75 }}>
         P75: {d._p75?.toFixed(2)}%
       </p>
-      <p style={{ color: cssVar('--chart-p50', '#1d4ed8'), fontWeight: 600 }}>
+      <p style={{ color: palette.p50, fontWeight: 600 }}>
         Median: {d._p50?.toFixed(2)}%
       </p>
-      <p style={{ color: cssVar('--chart-p75', '#3b82f6') }}>
+      <p style={{ color: palette.p75 }}>
         P25: {d._p25?.toFixed(2)}%
       </p>
-      <p style={{ color: cssVar('--chart-p95', '#ef4444') }}>
+      <p style={{ color: palette.p95 }}>
         P5: {d._p5?.toFixed(2)}%
       </p>
       {d._count != null && (
@@ -134,12 +134,8 @@ export default function WithdrawalRateChart({
 
   const minYear = data[0].year
   const maxYear = data.at(-1).year
-  const grid = cssVar('--chart-grid', '#e2e8f0')
-  const tick = cssVar('--chart-tick', '#64748b')
-  const median = cssVar('--chart-median', '#2563eb')
-  const bandOuter = cssVar('--chart-band-outer', '#fca5a5')
-  const bandInner = cssVar('--chart-band-inner', '#93c5fd')
-  const refDefault = cssVar('--chart-ref', '#0f172a')
+  const palette = getChartPalette(theme)
+  const { grid, tick, median, bandOuter, bandInner, ref: refDefault } = palette
   const fourPct = theme === 'dark' ? '#fbbf24' : '#b45309'
   const refColors = theme === 'dark' ? REF_LINE_COLORS_DARK : REF_LINE_COLORS_LIGHT
   const markers = prepareMarkers(referenceLines, minYear, maxYear, refColors, refDefault)
@@ -196,7 +192,7 @@ export default function WithdrawalRateChart({
               fill: tick,
             }}
           />
-          <Tooltip content={<WrTooltip />} />
+          <Tooltip content={<WrTooltip palette={palette} />} />
 
           <Area
             stackId="bands"

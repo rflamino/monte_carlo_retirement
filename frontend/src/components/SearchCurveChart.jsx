@@ -9,7 +9,7 @@ import {
   ResponsiveContainer,
   Legend,
 } from 'recharts'
-import { cssVar } from '../theme'
+import { getChartPalette } from '../theme'
 
 function SearchTooltip({ active, payload }) {
   if (!active || !payload?.length) return null
@@ -29,9 +29,7 @@ export default function SearchCurveChart({ searchCurve, theme = 'light' }) {
   const data = [...searchCurve.points].sort(
     (a, b) => a.working_months - b.working_months
   )
-  const grid = cssVar('--chart-grid', '#e2e8f0')
-  const tick = cssVar('--chart-tick', '#64748b')
-  const line = cssVar('--chart-median', '#2563eb')
+  const { grid, tick, median: line } = getChartPalette(theme)
   const targetColor = theme === 'dark' ? '#fbbf24' : '#b45309'
   const selectedColor = theme === 'dark' ? '#4ade80' : '#15803d'
 

@@ -1029,6 +1029,33 @@ body {
   color: var(--text);
 }
 
+.metric-sub {
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.warnings-banner {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.warnings-banner strong {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--text);
+}
+
+.warnings-banner ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
 .accent-green {
   color: var(--success);
 }
@@ -1120,7 +1147,7 @@ body {
 }
 
 .chart-mode-toggle button:not(.active):hover {
-  color: var(--text-primary);
+  color: var(--text);
   background: var(--border);
 }
 
@@ -1161,7 +1188,7 @@ body {
 
 .traj-ref-name {
   font-weight: 500;
-  color: var(--text-primary);
+  color: var(--text);
   max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;

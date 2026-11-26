@@ -279,6 +279,7 @@ function Section({ id, title, open, onToggle, children, badge }) {
 
 export default function ConfigEditor({ onSimulate, loading }) {
   const [config, setConfig] = useState(null)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [mode, setMode] = useState('form') // 'form' | 'json'
   const [jsonText, setJsonText] = useState('')
   const [jsonError, setJsonError] = useState(null)
@@ -294,16 +295,24 @@ export default function ConfigEditor({ onSimulate, loading }) {
   })
   const fileInput = useRef(null)
 
-  useEffect(() => {
+  const loadDefault = () => {
+    setLoadFailed(false)
+    setJsonError(null)
     getDefaultConfig()
       .then((cfg) => {
         setConfig(cfg)
         setJsonText(JSON.stringify(cfg, null, 2))
+        setLoadFailed(false)
       })
       .catch(() => {
         setConfig(null)
-        setJsonError('Could not load default configuration')
+        setLoadFailed(true)
+        setJsonError('Could not load default configuration. Is the backend server running?')
       })
+  }
+
+  useEffect(() => {
+    loadDefault()
   }, [])
 
   const flash = (msg) => {
@@ -442,7 +451,21 @@ export default function ConfigEditor({ onSimulate, loading }) {
   if (!config && mode === 'form') {
     return (
       <div className="config-editor">
-        <div className="cfg-loading">Loading configuration…</div>
+        {loadFailed ? (
+          <div className="cfg-loading">
+            <div className="parse-error">{jsonError}</div>
+            <div className="cfg-toolbar-actions" style={{ marginTop: 10 }}>
+              <button type="button" className="btn btn-sm" onClick={loadDefault}>
+                Retry
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => setMode('json')}>
+                Paste JSON
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="cfg-loading">Loading configuration…</div>
+        )}
       </div>
     )
   }
@@ -638,6 +661,7 @@ export default function ConfigEditor({ onSimulate, loading }) {
                 >
                   <PercentInput
                     value={config.inv1_returns_mean}
+                    min={-99.9}
                     onChange={(v) => update('inv1_returns_mean', v ?? 0)}
                   />
                 </Field>
@@ -705,6 +729,7 @@ export default function ConfigEditor({ onSimulate, loading }) {
                 >
                   <PercentInput
                     value={config.inv2_premium_over_inflation_mean}
+                    min={-99.9}
                     onChange={(v) => update('inv2_premium_over_inflation_mean', v ?? 0)}
                   />
                 </Field>
@@ -772,6 +797,7 @@ export default function ConfigEditor({ onSimulate, loading }) {
               >
                 <PercentInput
                   value={config.inflation_rate_mean}
+                  min={-99.9}
                   onChange={(v) => update('inflation_rate_mean', v ?? 0)}
                 />
               </Field>
@@ -884,7 +910,7 @@ export default function ConfigEditor({ onSimulate, loading }) {
                     <Field
                       label="Duration"
                       hint="years · blank = forever"
-                      tip="How many years payments last after they begin (from max(retirement age, start-at-age)). Leave blank for indefinite."
+                      tip="Fixed term in years measured from start-at-age, so payments stop at start-at-age + duration regardless of retirement age. Leave blank for indefinite."
                     >
                       <NumberInput
                         value={stream.duration_years}
@@ -1006,6 +1032,7 @@ export default function ConfigEditor({ onSimulate, loading }) {
                 <NumberInput
                   value={config.seed}
                   min={0}
+                  max={4294967295}
                   placeholder="random"
                   onChange={(v) => update('seed', v)}
                 />

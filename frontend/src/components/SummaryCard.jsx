@@ -3,11 +3,12 @@ const fmt = (v) =>
     ? '—'
     : v.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
 
-function Metric({ label, value, accent }) {
+function Metric({ label, value, sub, accent }) {
   return (
     <div className="metric">
       <span className="metric-label">{label}</span>
       <span className={'metric-value' + (accent ? ` accent-${accent}` : '')}>{value}</span>
+      {sub && <span className="metric-sub">{sub}</span>}
     </div>
   )
 }
@@ -17,6 +18,10 @@ export default function SummaryCard({ summary }) {
 
   const s = summary
   const probColor = s.success_probability >= s.target_probability ? 'green' : 'red'
+  const ciText =
+    s.success_ci_low != null && s.success_ci_high != null
+      ? `95% CI: ${s.success_ci_low}%–${s.success_ci_high}%`
+      : null
 
   return (
     <div className="card summary-card">
@@ -33,6 +38,7 @@ export default function SummaryCard({ summary }) {
         <Metric
           label="Success Probability"
           value={`${s.success_probability}%`}
+          sub={ciText}
           accent={probColor}
         />
         <Metric label="Target Probability" value={`${s.target_probability}%`} />

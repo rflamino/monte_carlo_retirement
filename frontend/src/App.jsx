@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from 'react'
+import { useState, useCallback, useRef, useLayoutEffect } from 'react'
 import ConfigEditor from './components/ConfigEditor'
 import SummaryCard from './components/SummaryCard'
 import TrajectoryChart from './components/TrajectoryChart'
@@ -13,8 +13,8 @@ import { applyTheme, getInitialTheme } from './theme'
 
 function downloadResultsJson(results, config) {
   const { seed: resultSeed, ...body } = results
-    const envelope = {
-    generated_at: new Date().toISOString().slice(0, 19),
+  const envelope = {
+    generated_at: new Date().toISOString(),
     seed: resultSeed ?? config?.seed ?? null,
     config: config ?? null,
     ...body,
@@ -48,7 +48,7 @@ export default function App() {
   const [iterations, setIterations] = useState([])
   const t0 = useRef(0)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyTheme(theme)
   }, [theme])
 
@@ -150,6 +150,16 @@ export default function App() {
                 Download results
               </button>
             </div>
+            {results.warnings?.length > 0 && (
+              <div className="warnings-banner" role="status">
+                <strong>Model caveats</strong>
+                <ul>
+                  {results.warnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <SummaryCard summary={results.summary} />
             {results.search_curve && (
               <SearchCurveChart theme={theme} searchCurve={results.search_curve} />

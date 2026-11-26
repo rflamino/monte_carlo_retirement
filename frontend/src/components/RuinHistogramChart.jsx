@@ -7,7 +7,7 @@ import {
   Tooltip,
   ResponsiveContainer,
 } from 'recharts'
-import { cssVar } from '../theme'
+import { getChartPalette } from '../theme'
 
 function binRuinYears(years, maxYearHint) {
   if (!years?.length) return []
@@ -50,8 +50,7 @@ export default function RuinHistogramChart({ ruinHistogram, theme = 'light' }) {
     pre_retirement_failures: preRetirement = 0,
   } = ruinHistogram
   const failPct = total > 0 ? ((failures / total) * 100).toFixed(1) : '0.0'
-  const grid = cssVar('--chart-grid', '#e2e8f0')
-  const tick = cssVar('--chart-tick', '#64748b')
+  const { grid, tick } = getChartPalette(theme)
   const bar = theme === 'dark' ? '#fb7185' : '#e11d48'
 
   if (failures === 0) {

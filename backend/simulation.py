@@ -30,6 +30,33 @@ def arithmetic_to_log_params(mean: float, vol: float) -> Tuple[float, float]:
     return mu_log, sigma_log
 
 
+def wilson_score_interval(
+    successes: int, total: int, z: float = 1.959963984540054
+) -> Tuple[float, float]:
+    """Two-sided Wilson score confidence interval in percentage points [0, 100]."""
+    if total <= 0:
+        return 0.0, 0.0
+    p = min(1.0, max(0.0, successes / total))
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    half = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total) / denom
+    return max(0.0, (center - half) * 100.0), min(100.0, (center + half) * 100.0)
+
+
+def wilson_half_width_pct(
+    target_probability_pct: float, total: int, z: float = 2.5758293035489004
+) -> float:
+    """Wilson score half-width (percentage points) around a target probability."""
+    if total <= 0:
+        return 100.0
+    p = min(1.0, max(0.0, target_probability_pct / 100.0))
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    half = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total) / denom
+    return min(100.0, half * 100.0)
+
+
 def retirement_age(current_age: float, working_months: int) -> float:
     """Age at the start of retirement given age at T=0 and months worked."""
     return current_age + working_months / MONTHS_PER_YEAR
@@ -193,7 +220,7 @@ def median_first_year_withdrawal_rate(summary_df: pd.DataFrame) -> float:
         else "First Year Gross Withdrawal"
     )
     withdraw = summary_df[withdrawal_column]
-    valid = start > SMALL_EPSILON
+    valid = (start > SMALL_EPSILON) & withdraw.notna()
     if not valid.any():
         return float("nan")
     rates = (withdraw[valid] / start[valid]) * 100.0
@@ -320,15 +347,19 @@ class RetirementMonteCarloSimulator:
 
     def _path_seeds(self, num_simulations: int) -> List[int]:
         """
-        Derive a fixed list of path seeds from the active SeedSequence.
+        Derive a fixed list of 128-bit path seeds from the active SeedSequence.
         Same seed list is reused across working-month candidates (common random numbers).
+        Full 128-bit entropy avoids 32-bit birthday collisions at large sample sizes.
         """
         cache_key = (self._stream_name, num_simulations)
         if cache_key not in self._path_seed_cache:
             # Spawn once and cache; do not re-spawn on subsequent calls.
             children = self._active_seed_seq.spawn(num_simulations)
             self._path_seed_cache[cache_key] = [
-                int(c.generate_state(1)[0]) for c in children
+                int.from_bytes(
+                    c.generate_state(4, dtype=np.uint32).tobytes(), "little"
+                )
+                for c in children
             ]
         return self._path_seed_cache[cache_key]
 
@@ -569,68 +600,113 @@ class RetirementMonteCarloSimulator:
         cost_basis_inv2: float,
         gain_inv1: float,
         gain_inv2: float,
-    ) -> Tuple[float, float, float, float, bool]:
+        loss_carryforward_inv1: float = 0.0,
+        loss_carryforward_inv2: float = 0.0,
+    ) -> Tuple[float, float, float, float, bool, float, float]:
         """
         Deduct annual mark-to-market taxes for one completed tax period.
 
         Gains are market P&L accumulated monthly, so contributions, withdrawals, and
-        internal rebalancing transfers are excluded. The combined bill is paid as a
-        portfolio cash outflow; selling an asset that uses realized-gain taxation can
-        itself require additional gross proceeds. Returns ``tax_failed`` when net
+        internal rebalancing transfers are excluded. Prior-period net losses carry
+        forward per asset (high-water mark) so recovery gains are not double-taxed.
+        Each asset pays its own annual tax first (come-cotas style), tapping the
+        other asset only on a shortfall. Returns ``tax_failed`` when net
         liquidation value cannot pay the assessed bill.
         """
         p = self.params_model
-        tax_due_inv1 = (
-            max(0.0, gain_inv1) * p.inv1_annual_tax_on_gains_rate
-            if not p.inv1_use_realized_gains_tax_system
-            else 0.0
-        )
-        tax_due_inv2 = (
-            max(0.0, gain_inv2) * p.inv2_annual_tax_on_gains_rate
-            if not p.inv2_use_realized_gains_tax_system
-            else 0.0
-        )
+        if not p.inv1_use_realized_gains_tax_system:
+            net_gain_inv1 = gain_inv1 - loss_carryforward_inv1
+            if net_gain_inv1 > 0.0:
+                tax_due_inv1 = net_gain_inv1 * p.inv1_annual_tax_on_gains_rate
+                new_loss_cf_inv1 = 0.0
+            else:
+                tax_due_inv1 = 0.0
+                new_loss_cf_inv1 = -net_gain_inv1
+        else:
+            tax_due_inv1 = 0.0
+            new_loss_cf_inv1 = 0.0
+
+        if not p.inv2_use_realized_gains_tax_system:
+            net_gain_inv2 = gain_inv2 - loss_carryforward_inv2
+            if net_gain_inv2 > 0.0:
+                tax_due_inv2 = net_gain_inv2 * p.inv2_annual_tax_on_gains_rate
+                new_loss_cf_inv2 = 0.0
+            else:
+                tax_due_inv2 = 0.0
+                new_loss_cf_inv2 = -net_gain_inv2
+        else:
+            tax_due_inv2 = 0.0
+            new_loss_cf_inv2 = 0.0
+
         total_tax_due = tax_due_inv1 + tax_due_inv2
+        total_paid = 0.0
 
-        capacity_inv1 = self._net_liquidation_value(
-            balance_inv1,
-            cost_basis_inv1,
-            p.inv1_use_realized_gains_tax_system,
-            p.inv1_realized_gains_tax_rate,
-        )
-        capacity_inv2 = self._net_liquidation_value(
-            balance_inv2,
-            cost_basis_inv2,
-            p.inv2_use_realized_gains_tax_system,
-            p.inv2_realized_gains_tax_rate,
-        )
-        total_capacity = capacity_inv1 + capacity_inv2
-        net_tax_payment = min(total_tax_due, total_capacity)
-        tax_failed = net_tax_payment < total_tax_due - SMALL_EPSILON
-
-        if total_capacity > SMALL_EPSILON and net_tax_payment > 0:
-            share_inv1 = capacity_inv1 / total_capacity
-            share_inv2 = 1.0 - share_inv1
-            balance_inv1, cost_basis_inv1, _, net1 = (
+        # Pay each asset's annual tax directly from that asset first.
+        if tax_due_inv1 > SMALL_EPSILON:
+            balance_inv1, cost_basis_inv1, _, paid1 = (
                 self._calculate_withdrawal_and_update(
                     balance_inv1,
                     cost_basis_inv1,
-                    net_tax_payment * share_inv1,
-                    p.inv1_use_realized_gains_tax_system,
-                    p.inv1_realized_gains_tax_rate,
+                    tax_due_inv1,
+                    False,
+                    0.0,
                 )
             )
-            balance_inv2, cost_basis_inv2, _, net2 = (
+            total_paid += paid1
+
+        if tax_due_inv2 > SMALL_EPSILON:
+            balance_inv2, cost_basis_inv2, _, paid2 = (
                 self._calculate_withdrawal_and_update(
                     balance_inv2,
                     cost_basis_inv2,
-                    net_tax_payment * share_inv2,
-                    p.inv2_use_realized_gains_tax_system,
-                    p.inv2_realized_gains_tax_rate,
+                    tax_due_inv2,
+                    False,
+                    0.0,
                 )
             )
-            if net1 + net2 < total_tax_due - SMALL_EPSILON:
-                tax_failed = True
+            total_paid += paid2
+
+        # Only tap the other asset if the taxed asset could not cover its own bill.
+        shortfall = total_tax_due - total_paid
+        if shortfall > SMALL_EPSILON:
+            cap1 = self._net_liquidation_value(
+                balance_inv1,
+                cost_basis_inv1,
+                p.inv1_use_realized_gains_tax_system,
+                p.inv1_realized_gains_tax_rate,
+            )
+            if cap1 > SMALL_EPSILON and shortfall > SMALL_EPSILON:
+                balance_inv1, cost_basis_inv1, _, extra1 = (
+                    self._calculate_withdrawal_and_update(
+                        balance_inv1,
+                        cost_basis_inv1,
+                        min(shortfall, cap1),
+                        p.inv1_use_realized_gains_tax_system,
+                        p.inv1_realized_gains_tax_rate,
+                    )
+                )
+                total_paid += extra1
+                shortfall = total_tax_due - total_paid
+
+            cap2 = self._net_liquidation_value(
+                balance_inv2,
+                cost_basis_inv2,
+                p.inv2_use_realized_gains_tax_system,
+                p.inv2_realized_gains_tax_rate,
+            )
+            if cap2 > SMALL_EPSILON and shortfall > SMALL_EPSILON:
+                balance_inv2, cost_basis_inv2, _, extra2 = (
+                    self._calculate_withdrawal_and_update(
+                        balance_inv2,
+                        cost_basis_inv2,
+                        min(shortfall, cap2),
+                        p.inv2_use_realized_gains_tax_system,
+                        p.inv2_realized_gains_tax_rate,
+                    )
+                )
+                total_paid += extra2
+
+        tax_failed = total_paid < total_tax_due - SMALL_EPSILON
 
         (
             balance_inv1,
@@ -650,6 +726,8 @@ class RetirementMonteCarloSimulator:
             balance_inv2,
             cost_basis_inv2,
             tax_failed,
+            new_loss_cf_inv1,
+            new_loss_cf_inv2,
         )
 
     def _draw_shock_path(self, n_months: int, path_seed: int) -> np.ndarray:
@@ -707,6 +785,8 @@ class RetirementMonteCarloSimulator:
         current_monthly_contribution = p.monthly_contribution
         gain_inv1_tax_year_acc = 0.0
         gain_inv2_tax_year_acc = 0.0
+        loss_carryforward_inv1 = 0.0
+        loss_carryforward_inv2 = 0.0
 
         master_cumulative_inflation = 1.0
         shock_idx = 0
@@ -825,6 +905,8 @@ class RetirementMonteCarloSimulator:
                     balance_inv2,
                     cost_basis_inv2,
                     tax_failed,
+                    loss_carryforward_inv1,
+                    loss_carryforward_inv2,
                 ) = self._apply_annual_gain_taxes(
                     balance_inv1,
                     cost_basis_inv1,
@@ -832,6 +914,8 @@ class RetirementMonteCarloSimulator:
                     cost_basis_inv2,
                     gain_inv1_tax_year_acc,
                     gain_inv2_tax_year_acc,
+                    loss_carryforward_inv1,
+                    loss_carryforward_inv2,
                 )
                 if tax_failed:
                     pre_retirement_tax_failed = True
@@ -953,48 +1037,9 @@ class RetirementMonteCarloSimulator:
                     net_other_monthly_income - nominal_monthly_expenses,
                 )
 
-                total_balance_before_month = balance_inv1 + balance_inv2
-                if (
-                    total_balance_before_month <= SMALL_EPSILON
-                    and monthly_withdrawal_needed > SMALL_EPSILON
-                ):
-                    year_funding_failed = True
-                    break
-
-                z_eq, z_inf, z_prem = shocks[min(shock_idx, len(shocks) - 1)]
-                shock_idx += 1
-
-                monthly_gross_inv1 = self._monthly_gross_from_shock(
-                    self._inv1_mu_log, self._inv1_sigma_log, z_eq
-                )
-                monthly_gross_inf = self._monthly_gross_from_shock(
-                    self._inf_mu_log, self._inf_sigma_log, z_inf
-                )
-                monthly_gross_prem = self._monthly_gross_from_shock(
-                    self._inv2_prem_mu_log, self._inv2_prem_sigma_log, z_prem
-                )
-                monthly_gross_inv2 = monthly_gross_inf * monthly_gross_prem
-
-                gain_inv1_tax_year_acc += balance_inv1 * (
-                    monthly_gross_inv1 - 1.0
-                )
-                gain_inv2_tax_year_acc += balance_inv2 * (
-                    monthly_gross_inv2 - 1.0
-                )
-                balance_inv1 *= monthly_gross_inv1
-                balance_inv2 *= monthly_gross_inv2
-                master_cumulative_inflation *= monthly_gross_inf
-                total_after_growth = balance_inv1 + balance_inv2
-
-                if (
-                    total_after_growth <= SMALL_EPSILON
-                    and monthly_withdrawal_needed > SMALL_EPSILON
-                ):
-                    balance_inv1 = max(0, balance_inv1)
-                    balance_inv2 = max(0, balance_inv2)
-                    year_funding_failed = True
-                    break
-
+                # Start-of-month retirement cashflows: expenses are priced at
+                # start-of-month inflation and funded BEFORE applying this month's
+                # market return, avoiding a 1-month unearned return bonus on spent cash.
                 net_capacity_inv1 = self._net_liquidation_value(
                     balance_inv1,
                     cost_basis_inv1,
@@ -1008,6 +1053,17 @@ class RetirementMonteCarloSimulator:
                     p.inv2_realized_gains_tax_rate,
                 )
                 total_net_capacity = net_capacity_inv1 + net_capacity_inv2
+
+                if (
+                    monthly_withdrawal_needed > SMALL_EPSILON
+                    and total_net_capacity <= SMALL_EPSILON
+                ):
+                    year_funding_failed = True
+                    years_to_ruin = (
+                        retirement_month_index + 1
+                    ) / MONTHS_PER_YEAR
+                    break
+
                 actual_monthly_withdrawal_target = max(
                     0.0,
                     min(monthly_withdrawal_needed, total_net_capacity),
@@ -1061,6 +1117,12 @@ class RetirementMonteCarloSimulator:
                 ):
                     year_funding_failed = True
 
+                if year_funding_failed:
+                    years_to_ruin = (
+                        retirement_month_index + 1
+                    ) / MONTHS_PER_YEAR
+                    break
+
                 (
                     balance_inv1,
                     cost_basis_inv1,
@@ -1074,6 +1136,30 @@ class RetirementMonteCarloSimulator:
                     cost_basis_inv2,
                 )
 
+                z_eq, z_inf, z_prem = shocks[min(shock_idx, len(shocks) - 1)]
+                shock_idx += 1
+
+                monthly_gross_inv1 = self._monthly_gross_from_shock(
+                    self._inv1_mu_log, self._inv1_sigma_log, z_eq
+                )
+                monthly_gross_inf = self._monthly_gross_from_shock(
+                    self._inf_mu_log, self._inf_sigma_log, z_inf
+                )
+                monthly_gross_prem = self._monthly_gross_from_shock(
+                    self._inv2_prem_mu_log, self._inv2_prem_sigma_log, z_prem
+                )
+                monthly_gross_inv2 = monthly_gross_inf * monthly_gross_prem
+
+                gain_inv1_tax_year_acc += balance_inv1 * (
+                    monthly_gross_inv1 - 1.0
+                )
+                gain_inv2_tax_year_acc += balance_inv2 * (
+                    monthly_gross_inv2 - 1.0
+                )
+                balance_inv1 *= monthly_gross_inv1
+                balance_inv2 *= monthly_gross_inv2
+                master_cumulative_inflation *= monthly_gross_inf
+
                 balance_inv1, cost_basis_inv1, balance_inv2, cost_basis_inv2 = (
                     self._rebalance_portfolio(
                         balance_inv1, cost_basis_inv1, balance_inv2, cost_basis_inv2
@@ -1083,16 +1169,15 @@ class RetirementMonteCarloSimulator:
                 absolute_month_number = (
                     working_months + retirement_month_index + 1
                 )
-                if (
-                    not year_funding_failed
-                    and absolute_month_number % MONTHS_PER_YEAR == 0
-                ):
+                if absolute_month_number % MONTHS_PER_YEAR == 0:
                     (
                         balance_inv1,
                         cost_basis_inv1,
                         balance_inv2,
                         cost_basis_inv2,
                         tax_failed,
+                        loss_carryforward_inv1,
+                        loss_carryforward_inv2,
                     ) = self._apply_annual_gain_taxes(
                         balance_inv1,
                         cost_basis_inv1,
@@ -1100,17 +1185,17 @@ class RetirementMonteCarloSimulator:
                         cost_basis_inv2,
                         gain_inv1_tax_year_acc,
                         gain_inv2_tax_year_acc,
+                        loss_carryforward_inv1,
+                        loss_carryforward_inv2,
                     )
                     gain_inv1_tax_year_acc = 0.0
                     gain_inv2_tax_year_acc = 0.0
                     if tax_failed:
                         year_funding_failed = True
-
-                if year_funding_failed:
-                    years_to_ruin = (
-                        retirement_month_index + 1
-                    ) / MONTHS_PER_YEAR
-                    break
+                        years_to_ruin = (
+                            retirement_month_index + 1
+                        ) / MONTHS_PER_YEAR
+                        break
 
             year_gross_withdrawal = (
                 total_gross_withdraw_inv1_this_year + total_gross_withdraw_inv2_this_year
@@ -1135,10 +1220,8 @@ class RetirementMonteCarloSimulator:
                 # A partial failure year is not comparable with full annual rates.
                 withdrawal_rate_trajectory.append(float("nan"))
                 if year_num == 0:
-                    first_year_gross_withdrawal = year_gross_withdrawal
-                    first_year_real_gross_withdrawal = (
-                        total_real_gross_withdraw_this_year
-                    )
+                    first_year_gross_withdrawal = float("nan")
+                    first_year_real_gross_withdrawal = float("nan")
                 break
 
             withdrawal_rate_trajectory.append(year_wr_pct)
@@ -1168,6 +1251,8 @@ class RetirementMonteCarloSimulator:
                 balance_inv2,
                 cost_basis_inv2,
                 tax_failed,
+                loss_carryforward_inv1,
+                loss_carryforward_inv2,
             ) = self._apply_annual_gain_taxes(
                 balance_inv1,
                 cost_basis_inv1,
@@ -1175,10 +1260,17 @@ class RetirementMonteCarloSimulator:
                 cost_basis_inv2,
                 gain_inv1_tax_year_acc,
                 gain_inv2_tax_year_acc,
+                loss_carryforward_inv1,
+                loss_carryforward_inv2,
             )
             if tax_failed:
                 path_succeeded = False
                 years_to_ruin = float(p.retirement_years)
+                if withdrawal_rate_trajectory:
+                    withdrawal_rate_trajectory[-1] = float("nan")
+                if p.retirement_years == 1:
+                    first_year_gross_withdrawal = float("nan")
+                    first_year_real_gross_withdrawal = float("nan")
             if yearly_trajectory:
                 yearly_trajectory[-1] = balance_inv1 + balance_inv2
 
@@ -1288,9 +1380,8 @@ class RetirementMonteCarloSimulator:
                     _run_path_in_worker, args_for_starmap, chunksize=chunksize
                 )
             except Exception as e:
-                logger.error(
-                    f"Multiprocessing pool error: {e}. Falling back to sequential execution.",
-                    exc_info=True,
+                logger.exception(
+                    f"Multiprocessing pool error: {e}. Falling back to sequential execution."
                 )
                 self.close()
                 all_results_list = [
@@ -1333,6 +1424,17 @@ class RetirementMonteCarloSimulator:
 
         percentiles_to_calc = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]
 
+        real_df: Optional[pd.DataFrame] = None
+        if real_trajectories_raw:
+            try:
+                real_df = pd.DataFrame(real_trajectories_raw).transpose()
+                if not real_df.empty:
+                    real_trajectory_percentiles_df = real_df.quantile(
+                        percentiles_to_calc, axis=1
+                    ).transpose()
+            except Exception as e:
+                logger.exception(f"Error processing real trajectories: {e}")
+
         if trajectories_raw:
             try:
                 min_len = min(map(len, trajectories_raw))
@@ -1349,39 +1451,27 @@ class RetirementMonteCarloSimulator:
                         percentiles_to_calc, axis=1
                     ).transpose()
 
-                    num_sample_paths = min(len(trajectory_df.columns), 5)
+                    num_sample_paths = min(trajectory_df.shape[1], 5)
                     if num_sample_paths > 0:
-                        actual_num_to_sample = min(
-                            num_sample_paths, trajectory_df.shape[1]
+                        sample_rng = np.random.default_rng(self.main_seed)
+                        chosen_idx = sample_rng.choice(
+                            trajectory_df.shape[1],
+                            size=num_sample_paths,
+                            replace=False,
                         )
-                        sampled = trajectory_df.sample(
-                            n=actual_num_to_sample,
-                            axis=1,
-                            random_state=self.main_seed,
+                        sample_trajectories_list = (
+                            trajectory_df.iloc[:, chosen_idx].values.T.tolist()
                         )
-                        sample_trajectories_list = sampled.values.T.tolist()
-                        if real_trajectories_raw:
-                            real_df_full = pd.DataFrame(real_trajectories_raw).transpose()
-                            sample_real_trajectories_list = real_df_full.loc[
-                                :, sampled.columns
-                            ].values.T.tolist()
+                        if real_df is not None and not real_df.empty:
+                            sample_real_trajectories_list = (
+                                real_df.iloc[:, chosen_idx].values.T.tolist()
+                            )
             except ValueError as ve:
-                logger.error(
-                    f"Error processing trajectories, possibly due to inconsistent lengths: {ve}",
-                    exc_info=True,
+                logger.exception(
+                    f"Error processing trajectories, possibly due to inconsistent lengths: {ve}"
                 )
             except Exception as e:
-                logger.error(f"Error processing trajectories: {e}", exc_info=True)
-
-        if real_trajectories_raw:
-            try:
-                real_df = pd.DataFrame(real_trajectories_raw).transpose()
-                if not real_df.empty:
-                    real_trajectory_percentiles_df = real_df.quantile(
-                        percentiles_to_calc, axis=1
-                    ).transpose()
-            except Exception as e:
-                logger.error(f"Error processing real trajectories: {e}", exc_info=True)
+                logger.exception(f"Error processing trajectories: {e}")
 
         wr_percentiles_df: Optional[pd.DataFrame] = None
         wr_observation_counts: Optional[List[int]] = None
@@ -1401,9 +1491,8 @@ class RetirementMonteCarloSimulator:
                         int(v) for v in wr_df.count(axis=1).tolist()
                     ]
             except Exception as e:
-                logger.error(
-                    f"Error processing withdrawal-rate trajectories: {e}",
-                    exc_info=True,
+                logger.exception(
+                    f"Error processing withdrawal-rate trajectories: {e}"
                 )
 
         return (
@@ -1586,72 +1675,107 @@ class RetirementMonteCarloSimulator:
             else:
                 lo = mid
 
-        # Monte Carlo estimates can dip locally near the transition. Densely verify
-        # only that band — not the whole path from T=0.
+        # --- Phase 3: Local verification around the bisection transition ---
         #
-        # Margin uses a 3-sigma binomial SE at the *target* rate (not worst-case
-        # p=0.5). At 99% with 200 sims that is ~2pp; the old p=0.5 formula was ~11pp
-        # and often restarted verification from month 0.
+        # Use a Wilson score half-width around the target rate (accurate across
+        # [0, 100]%, including extreme tail targets like 99.9%).
         local_dip_pad_months = 12
-        p_tgt = min(0.99, max(0.01, target_probability_pct / 100.0))
-        uncertainty_margin_pct = min(
-            100.0,
-            300.0
-            * math.sqrt(p_tgt * (1.0 - p_tgt))
-            / math.sqrt(max(sim_count, 1)),
+        confirm_months = 2
+        uncertainty_margin_pct = wilson_half_width_pct(
+            target_probability_pct, sim_count
         )
-        confident_misses = [
-            month
-            for month, probability in probability_cache.items()
-            if (
-                starting_working_months <= month < best
-                and probability
-                < target_probability_pct - uncertainty_margin_pct
-            )
-        ]
-        latest_confident_miss = (
-            max(confident_misses)
-            if confident_misses
-            else starting_working_months
-        )
-        verification_start = max(
-            starting_working_months,
-            lo - local_dip_pad_months,
-            latest_confident_miss,
-        )
-        verification_start = min(verification_start, best)
-        if verbose:
-            logger.info(
-                f"  Verifying each month from {verification_start} to {best} "
-                f"(margin ±{uncertainty_margin_pct:.1f}pp, pad {local_dip_pad_months}m) "
-                "for local non-monotone Monte Carlo estimates."
-            )
-        if progress_callback:
-            progress_callback(
-                {
-                    "type": "search_refining",
-                    "working_months": best,
-                    "lo": verification_start,
-                    "hi": best,
-                }
-            )
-        for month in range(verification_start, best + 1):
-            _test(month)
 
-        # Accept an earlier month only if it *and* every later month up to `best`
-        # cleared the target. Taking the plain minimum over the band would accept a
-        # single probe that drew favourable noise, recommending a date the
-        # surrounding months contradict.
-        earliest = best
-        month = best - 1
-        while month >= verification_start:
-            probability = probability_cache.get(month)
-            if probability is None or probability < target_probability_pct:
-                break
-            earliest = month
-            month -= 1
-        best = earliest
-        best_prob = probability_cache[best]
+        # 3a. Forward confirmation: if `best` barely cleared the target (within
+        # the Monte Carlo noise band), confirm the next `confirm_months` also
+        # clear it so an isolated lucky bisection probe cannot pull the estimate
+        # forward prematurely.
+        if best_prob < target_probability_pct + uncertainty_margin_pct:
+            candidate = best
+            while candidate <= max_total_months:
+                cand_prob = _test(candidate)
+                if cand_prob < target_probability_pct:
+                    candidate += 1
+                    continue
+                end_confirm = min(candidate + confirm_months, max_total_months)
+                failed_at: Optional[int] = None
+                for fwd in range(candidate + 1, end_confirm + 1):
+                    if _test(fwd) < target_probability_pct:
+                        failed_at = fwd
+                        break
+                if failed_at is None:
+                    best = candidate
+                    best_prob = cand_prob
+                    break
+                candidate = failed_at + 1
+
+        # 3b. Backward local-dip check: if `best - 1` is only a *marginal* miss
+        # (within the noise band), bisection may have bounced off a single-month
+        # non-monotone dip. Walk backward with early stopping (halt on a clear
+        # miss or two consecutive misses) and only move `best` earlier for a
+        # sustained run of at least `confirm_months` consecutive passes.
+        lo_month = best - 1
+        lo_prob = probability_cache.get(lo_month)
+        if (
+            lo_month >= starting_working_months
+            and lo_prob is not None
+            and lo_prob >= target_probability_pct - uncertainty_margin_pct
+        ):
+            confident_misses = [
+                month
+                for month, probability in probability_cache.items()
+                if (
+                    starting_working_months <= month < best
+                    and probability
+                    < target_probability_pct - uncertainty_margin_pct
+                )
+            ]
+            latest_confident_miss = (
+                max(confident_misses) + 1
+                if confident_misses
+                else starting_working_months
+            )
+            verification_start = max(
+                starting_working_months,
+                lo_month - local_dip_pad_months,
+                latest_confident_miss,
+            )
+            verification_start = min(verification_start, best)
+            if verification_start < lo_month:
+                if verbose:
+                    logger.info(
+                        f"  Checking backward from {lo_month - 1} down to {verification_start} "
+                        f"(Wilson margin ±{uncertainty_margin_pct:.1f}pp) "
+                        "for a sustained pass before a marginal dip."
+                    )
+                if progress_callback:
+                    progress_callback(
+                        {
+                            "type": "search_refining",
+                            "working_months": best,
+                            "lo": verification_start,
+                            "hi": best,
+                        }
+                    )
+                miss_streak = 1  # lo_month already missed marginally
+                pass_run = 0
+                earliest_sustained = best
+                for month in range(lo_month - 1, verification_start - 1, -1):
+                    prob = _test(month)
+                    if prob >= target_probability_pct:
+                        pass_run += 1
+                        miss_streak = 0
+                        if pass_run >= confirm_months:
+                            earliest_sustained = month
+                    else:
+                        pass_run = 0
+                        miss_streak += 1
+                        if (
+                            prob < target_probability_pct - uncertainty_margin_pct
+                            or miss_streak >= 2
+                        ):
+                            break
+                best = earliest_sustained
+                best_prob = probability_cache[best]
 
         if verbose:
             logger.info(

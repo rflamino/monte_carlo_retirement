@@ -97,11 +97,11 @@ def plot_simulation_results(
                 )
                 if stream_is_lump_sum(stream):
                     input_lines.append(
-                        f" {stream.name[:10]}: ${stream.lump_sum_today:,.0f} lump, at age {stream.start_at_age:g}, {stream.tax_rate * 100:.0f}%Tax"
+                        f" {stream.name[:10]}: ${stream.lump_sum_today:,.0f} lump, at age {stream.start_at_age:g}, {stream.tax_rate * 100:g}%Tax"
                     )
                 else:
                     input_lines.append(
-                        f" {stream.name[:10]}: ${stream.monthly_amount_today:,.0f}/mo, from age {stream.start_at_age:g}{duration_str}, {stream.tax_rate * 100:.0f}%Tax"
+                        f" {stream.name[:10]}: ${stream.monthly_amount_today:,.0f}/mo, from age {stream.start_at_age:g}{duration_str}, {stream.tax_rate * 100:g}%Tax"
                     )
 
     output_lines = [
@@ -196,7 +196,7 @@ def plot_simulation_results(
         plt.savefig(filename, dpi=150)
         logger.info(f"Histogram plot saved to {filename}")
     except Exception as e:
-        logger.error(f"Error saving histogram plot '{filename}': {e}", exc_info=True)
+        logger.exception(f"Error saving histogram plot '{filename}': {e}")
     plt.close()
 
 
@@ -471,6 +471,6 @@ def plot_portfolio_trajectories(
         plt.savefig(filename, dpi=dpi_setting)
         logger.info(f"Trajectory plot saved to {filename} (DPI: {dpi_setting})")
     except Exception as e:
-        logger.error(f"Error saving trajectory plot '{filename}': {e}", exc_info=True)
+        logger.exception(f"Error saving trajectory plot '{filename}': {e}")
     finally:
         plt.close()

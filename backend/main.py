@@ -65,7 +65,7 @@ def main():
         logger.error(f"Configuration file error: {e}")
         return
     except Exception as e:
-        logger.error(f"Configuration validation error: {e}", exc_info=True)
+        logger.exception(f"Configuration validation error: {e}")
         return
 
     log_input_parameters(config)

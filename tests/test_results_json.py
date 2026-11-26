@@ -97,6 +97,9 @@ def test_assemble_and_write_results_json_roundtrip(tmp_path: Path):
     ):
         assert key in result["summary"]
     assert result["summary"]["required_working_months"] == 24
+    assert result["summary"]["success_ci_low"] <= result["summary"]["success_probability"]
+    assert result["summary"]["success_ci_high"] >= result["summary"]["success_probability"]
+    assert isinstance(result["warnings"], list)
     assert result["search_curve"]["selected_working_months"] == 24
     assert len(result["search_curve"]["points"]) == 2
     assert result["search_curve"]["points"][-1]["probability"] == 86.0

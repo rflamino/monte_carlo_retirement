@@ -8,7 +8,13 @@ import {
   ResponsiveContainer,
   ReferenceLine,
 } from 'recharts'
-import { cssVar } from '../theme'
+import { getChartPalette } from '../theme'
+
+function formatBalanceLabel(dollars) {
+  if (Math.abs(dollars) < 1) return '$0'
+  if (Math.abs(dollars) < 1e6) return `$${Math.round(dollars / 1e3)}k`
+  return `$${(dollars / 1e6).toFixed(1)}M`
+}
 
 function binData(values, successFlags, numBins = 60) {
   const successful = values.filter((v, i) =>
@@ -31,8 +37,9 @@ function binData(values, successFlags, numBins = 60) {
 
   if (max <= min) {
     return {
-      bins: [{ label: `$${(min / 1e6).toFixed(1)}M`, count: successfulCount, mid: min / 1e6 }],
+      bins: [{ id: 0, label: formatBalanceLabel(min), count: successfulCount, mid: min / 1e6 }],
       median: median / 1e6,
+      medianDollars: median,
       successRate,
     }
   }
@@ -50,12 +57,14 @@ function binData(values, successFlags, numBins = 60) {
   })
 
   return {
-    bins: bins.map((b) => ({
-      label: `$${((b.start + b.end) / 2 / 1e6).toFixed(1)}M`,
+    bins: bins.map((b, i) => ({
+      id: i,
+      label: formatBalanceLabel((b.start + b.end) / 2),
       count: b.count,
       mid: (b.start + b.end) / 2 / 1e6,
     })),
     median: median / 1e6,
+    medianDollars: median,
     successRate,
   }
 }
@@ -79,11 +88,8 @@ export default function HistogramChart({
 }) {
   if (!finalBalances?.length) return null
 
-  const { bins, median, successRate } = binData(finalBalances, successFlags)
-  const grid = cssVar('--chart-grid', '#e2e8f0')
-  const tick = cssVar('--chart-tick', '#64748b')
-  const bar = cssVar('--chart-bar', '#60a5fa')
-  const medianColor = cssVar('--chart-median', '#2563eb')
+  const { bins, median, medianDollars, successRate } = binData(finalBalances, successFlags)
+  const { grid, tick, bar, median: medianColor } = getChartPalette(theme)
 
   if (bins.length === 0) {
     return (
@@ -93,6 +99,11 @@ export default function HistogramChart({
       </div>
     )
   }
+
+  const medianBin = bins.reduce(
+    (best, b) => (Math.abs(b.mid - median) < Math.abs(best.mid - median) ? b : best),
+    bins[0],
+  )
 
   return (
     <div className="card chart-card" data-theme-chart={theme}>
@@ -106,7 +117,8 @@ export default function HistogramChart({
         <BarChart data={bins} margin={{ top: 24, right: 20, bottom: 20, left: 20 }}>
           <CartesianGrid strokeDasharray="3 3" stroke={grid} />
           <XAxis
-            dataKey="label"
+            dataKey="id"
+            tickFormatter={(id) => bins[id]?.label ?? ''}
             tick={{ fontSize: 10, fill: tick }}
             interval={Math.max(0, Math.floor(bins.length / 10) - 1)}
             label={{
@@ -131,15 +143,12 @@ export default function HistogramChart({
           <Tooltip content={<HistTooltip />} />
           <Bar dataKey="count" fill={bar} radius={[2, 2, 0, 0]} />
           <ReferenceLine
-            x={bins.reduce(
-              (best, b) => (Math.abs(b.mid - median) < Math.abs(best.mid - median) ? b : best),
-              bins[0],
-            ).label}
+            x={medianBin.id}
             stroke={medianColor}
             strokeDasharray="6 3"
             strokeWidth={2}
             label={{
-              value: `Median: $${median.toFixed(1)}M`,
+              value: `Median: ${formatBalanceLabel(medianDollars)}`,
               position: 'top',
               fontSize: 11,
               fill: medianColor,

@@ -7,18 +7,18 @@ from typing import Any, Dict, List, Optional
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from starlette.responses import StreamingResponse
-
-_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
-_PROJECT_ROOT = os.path.dirname(_BACKEND_DIR)
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 from pydantic import BaseModel, Field
+from starlette.responses import StreamingResponse
 
-from config import Config
+from config import Config, collect_config_warnings
 from constants import MONTHS_PER_YEAR
 from results import assemble_simulation_result
 from simulation import RetirementMonteCarloSimulator
+
+_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.dirname(_BACKEND_DIR)
 
 
 # ---------------------------------------------------------------------------
@@ -31,6 +31,8 @@ class SimulationSummary(BaseModel):
     working_period_is_estimate: bool = True
     retirement_age: Optional[float] = None
     success_probability: float
+    success_ci_low: Optional[float] = None
+    success_ci_high: Optional[float] = None
     target_probability: float
     median_start_balance: float
     median_final_balance_successful: float
@@ -111,6 +113,7 @@ class SimulationResponse(BaseModel):
     ruin_histogram: Optional[RuinHistogramData] = None
     histogram: HistogramData
     reference_lines: List[ReferenceLineData] = []
+    warnings: List[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -252,7 +255,11 @@ async def validate_config(body: SimulationRequest):
         config = Config(**body.config)
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Invalid configuration: {e}")
-    return {"valid": True, "scenario": config.Nickname}
+    return {
+        "valid": True,
+        "scenario": config.Nickname,
+        "warnings": collect_config_warnings(config),
+    }
 
 
 @app.post("/api/simulate", response_model=SimulationResponse)
@@ -272,7 +279,7 @@ async def simulate(body: SimulationRequest):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        logger.error(f"Simulation failed: {e}", exc_info=True)
+        logger.exception(f"Simulation failed: {e}")
         raise HTTPException(status_code=500, detail=f"Simulation error: {e}")
 
     logger.info(f"Simulation complete for '{config.Nickname}'")
@@ -290,11 +297,12 @@ async def simulate_stream(body: SimulationRequest):
     logger.info(f"Received streaming simulation request for '{config.Nickname}'")
 
     async def event_generator():
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
 
-        def _emit(event: dict):
-            loop.call_soon_threadsafe(queue.put_nowait, event)
+        def _emit(event: Optional[dict]):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(queue.put_nowait, event)
 
         def _run():
             try:
@@ -363,7 +371,7 @@ async def simulate_stream(body: SimulationRequest):
             finally:
                 _emit(None)
 
-        asyncio.get_event_loop().run_in_executor(None, _run)
+        loop.run_in_executor(None, _run)
 
         while True:
             event = await queue.get()

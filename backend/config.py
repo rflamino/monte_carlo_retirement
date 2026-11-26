@@ -51,9 +51,9 @@ class OtherIncomeStreamConfig(BaseModel):
         None,
         ge=0,
         description=(
-            "How many years monthly payments last after they begin "
-            "(from max(retirement_age, start_at_age)). None = indefinitely. "
-            "Ignored for lump_sum streams."
+            "Fixed term in years measured from start_at_age, so payments stop at "
+            "start_at_age + duration_years regardless of retirement age. "
+            "None = indefinitely. Ignored for lump_sum streams."
         ),
     )
     inflation_indexed: bool = Field(
@@ -154,6 +154,38 @@ class Config(BaseModel):
     @property
     def allocation_inv2_pct(self) -> float:
         return 1.0 - self.allocation_inv1_pct
+
+
+def collect_config_warnings(config: Config) -> List[str]:
+    """Return non-blocking modeling caveats for a validated configuration."""
+    warnings: List[str] = []
+    if config.inv1_returns_volatility < 0.05:
+        warnings.append(
+            f"Equity (Inv1) volatility ({config.inv1_returns_volatility * 100:.1f}%) is "
+            "unusually low (typical equities ~15%), which understates sequence-of-returns risk."
+        )
+    if config.inflation_rate_volatility > 0.05:
+        warnings.append(
+            f"Inflation volatility ({config.inflation_rate_volatility * 100:.1f}%) is relatively high."
+        )
+    if (
+        config.monthly_contribution > 0
+        and config.contribution_growth_rate_annual < config.inflation_rate_mean
+    ):
+        warnings.append(
+            f"Contribution growth ({config.contribution_growth_rate_annual * 100:.1f}%/yr) is "
+            f"below mean inflation ({config.inflation_rate_mean * 100:.1f}%/yr), so real savings "
+            "shrink over time."
+        )
+    tail_prob = max(0.0, 1.0 - config.target_probability / 100.0)
+    if tail_prob > 0 and (1.0 / config.num_simulations_search) > tail_prob:
+        warnings.append(
+            f"Search sample size ({config.num_simulations_search} paths) cannot resolve a "
+            f"{config.target_probability:g}% target (1 failure drops rate to "
+            f"{(1.0 - 1.0 / config.num_simulations_search) * 100:.2f}%), forcing 100% pass "
+            "during search."
+        )
+    return warnings
 
 
 def load_config_from_json(file_path: str) -> Dict[str, Any]:

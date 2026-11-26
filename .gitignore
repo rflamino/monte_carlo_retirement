@@ -83,4 +83,5 @@ ret_proj_*.log
 ret_proj_*_RESULTS.json
 server.log
 # personal config files
-reinaldo.json 
+reinaldo.json
+Reinaldo.json

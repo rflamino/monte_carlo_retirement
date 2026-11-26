@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-from config import Config, OtherIncomeStreamConfig
+from config import Config, OtherIncomeStreamConfig, collect_config_warnings
 from constants import MAX_SEED, MONTHS_PER_YEAR, SMALL_EPSILON
 from simulation import (
     RetirementMonteCarloSimulator,
@@ -18,6 +18,7 @@ from simulation import (
     stream_payment_end_month_index,
     stream_retirement_payment_window,
     trajectory_time_points,
+    wilson_score_interval,
 )
 
 
@@ -371,8 +372,8 @@ def test_search_rejects_isolated_lucky_probe():
     assert probability == pytest.approx(53.25)
 
 
-def test_search_accepts_sustained_earlier_pass():
-    """A run of months that all clear the target does move the estimate earlier."""
+def test_search_rejects_isolated_lucky_probe_hit_by_bisection():
+    """Even if Phase 2 bisection lands directly on a lucky probe, forward confirmation rejects it."""
     import pandas as pd
 
     config = _base_config(
@@ -384,9 +385,14 @@ def test_search_accepts_sustained_earlier_pass():
     sim = RetirementMonteCarloSimulator(config)
 
     def fake_run(working_months: int, num_simulations: int):
-        # Bisect lands on 24, but every month from 20 up also clears the target,
-        # so the transition genuinely sits at 20.
-        success_count = 213 if working_months >= 20 else 199
+        # Phase 1 brackets [12, 24]. Phase 2 tests mid=18 (miss), then mid=21!
+        # Month 21 barely passes due to noise, while 22 and 23 fail.
+        if working_months == 21:
+            success_count = 201  # 50.25% — isolated lucky probe hit by bisection
+        elif working_months >= 24:
+            success_count = 213  # 53.25%
+        else:
+            success_count = 199  # 49.75%
         flags = [True] * success_count + [False] * (
             num_simulations - success_count
         )
@@ -403,7 +409,46 @@ def test_search_accepts_sustained_earlier_pass():
 
     sim.run_monte_carlo_simulations = fake_run  # type: ignore[method-assign]
     months, probability, _ = sim.find_minimum_working_months(verbose=False)
-    assert months == 20
+    assert months == 24
+    assert probability == pytest.approx(53.25)
+
+
+def test_search_accepts_sustained_earlier_pass():
+    """A sustained earlier pass separated by a single marginal dip moves the estimate earlier."""
+    import pandas as pd
+
+    config = _base_config(
+        target_probability=50.0,
+        starting_working_months_search=0,
+        num_simulations_search=400,
+        seed=0,
+    )
+    sim = RetirementMonteCarloSimulator(config)
+
+    def fake_run(working_months: int, num_simulations: int):
+        # Phase 1 brackets [12, 24]. Phase 2 tests 18 (miss), 21 (marginal dip -> miss),
+        # 22 (hit -> lo=21, best=22). Months 19 and 20 are a genuine sustained pass.
+        if working_months in (19, 20) or working_months >= 22:
+            success_count = 213  # 53.25%
+        else:
+            success_count = 199  # 49.75% (marginal miss at 21)
+        flags = [True] * success_count + [False] * (
+            num_simulations - success_count
+        )
+        df = pd.DataFrame(
+            {
+                "Start Balance": [100.0] * num_simulations,
+                "Final Balance": [1.0 if ok else 0.0 for ok in flags],
+                "Success": flags,
+                "First Year Gross Withdrawal": [1.0] * num_simulations,
+                "Inflation At Retirement": [1.0] * num_simulations,
+            }
+        )
+        return df, None, None, None, None, None, None
+
+    sim.run_monte_carlo_simulations = fake_run  # type: ignore[method-assign]
+    months, probability, _ = sim.find_minimum_working_months(verbose=False)
+    assert months == 19
     assert probability == pytest.approx(53.25)
 
 
@@ -1024,8 +1069,9 @@ def test_years_to_ruin_and_real_trajectory():
     summary, traj, _, _, real_traj, _, wr_counts = (
         sim.run_monte_carlo_simulations(0, 20)
     )
-    assert (summary["Success"] == False).all()
+    assert (~summary["Success"]).all()
     assert summary["YearsToRuin"].notna().all()
+    assert math.isnan(median_first_year_withdrawal_rate(summary))
     assert real_traj is not None and traj is not None
     assert len(real_traj) == len(traj)
     assert wr_counts == [0] * config.retirement_years
@@ -1326,4 +1372,124 @@ def test_streaming_endpoint_emits_schema_valid_result():
     parsed = SimulationResponse.model_validate(result_events[0]["data"])
     assert parsed.summary.required_working_months == 13
     assert parsed.summary.working_period_is_estimate is False
+
+
+def test_zero_real_return_retirement_has_no_free_lunch():
+    """With return == inflation (0% real return), 12 months of $1k/mo real spend exhausts $12k."""
+    config = _deterministic_config(
+        current_age=60.0,
+        initial_balance=12_000.0,
+        monthly_expenses=1_000.0,
+        retirement_years=1,
+        allocation_inv1_pct=1.0,
+        inv1_returns_mean=0.12,
+        inflation_rate_mean=0.12,
+        seed=1,
+    )
+    result = RetirementMonteCarloSimulator(config)._run_single_simulation_path(
+        working_months=0, path_seed=1
+    )
+    assert result["Success"] is True
+    assert result["Final Balance"] == pytest.approx(0.0, abs=1e-6)
+    assert result["RealTrajectory"][-1] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_annual_tax_loss_carryforward_and_per_asset_payment():
+    """Annual tax carries losses forward and deducts directly from the taxed asset first."""
+    config = _base_config(
+        allocation_inv1_pct=0.5,
+        inv1_use_realized_gains_tax_system=True,
+        inv1_realized_gains_tax_rate=0.50,
+        inv2_use_realized_gains_tax_system=False,
+        inv2_annual_tax_on_gains_rate=0.20,
+    )
+    sim = RetirementMonteCarloSimulator(config)
+
+    # Year 1: Inv2 suffers a $100 loss -> no tax, $100 loss carryforward.
+    b1, c1, b2, c2, failed, cf1, cf2 = sim._apply_annual_gain_taxes(
+        balance_inv1=100.0,
+        cost_basis_inv1=0.0,
+        balance_inv2=100.0,
+        cost_basis_inv2=100.0,
+        gain_inv1=0.0,
+        gain_inv2=-100.0,
+        loss_carryforward_inv1=0.0,
+        loss_carryforward_inv2=0.0,
+    )
+    assert failed is False
+    assert cf1 == pytest.approx(0.0)
+    assert cf2 == pytest.approx(100.0)
+    assert b1 + b2 == pytest.approx(200.0)
+
+    # Year 2: Inv2 recovers $100 -> offset by $100 carryforward -> $0 tax owed.
+    b1, c1, b2, c2, failed, cf1, cf2 = sim._apply_annual_gain_taxes(
+        balance_inv1=100.0,
+        cost_basis_inv1=0.0,
+        balance_inv2=100.0,
+        cost_basis_inv2=100.0,
+        gain_inv1=0.0,
+        gain_inv2=100.0,
+        loss_carryforward_inv1=cf1,
+        loss_carryforward_inv2=cf2,
+    )
+    assert failed is False
+    assert cf2 == pytest.approx(0.0)
+    assert b1 + b2 == pytest.approx(200.0)
+
+    # Year 3: Inv2 earns $50 net gain -> $10 annual tax paid from Inv2 directly,
+    # NOT by selling Inv1 (which has 100% embedded gain and 50% realized tax).
+    # After $10 leaves Inv2 (b1=100, b2=90), rebalancing sells Inv1 to reach 50/50,
+    # which is far less realized tax than selling $5 of Inv1 directly before rebalancing.
+    config_inv2_only = _base_config(
+        allocation_inv1_pct=0.0,
+        inv1_use_realized_gains_tax_system=True,
+        inv1_realized_gains_tax_rate=0.50,
+        inv2_use_realized_gains_tax_system=False,
+        inv2_annual_tax_on_gains_rate=0.20,
+    )
+    sim2 = RetirementMonteCarloSimulator(config_inv2_only)
+    b1, c1, b2, c2, failed, cf1, cf2 = sim2._apply_annual_gain_taxes(
+        balance_inv1=100.0,
+        cost_basis_inv1=0.0,
+        balance_inv2=100.0,
+        cost_basis_inv2=100.0,
+        gain_inv1=0.0,
+        gain_inv2=50.0,
+    )
+    assert failed is False
+    # Only the $10 annual tax from Inv2 plus the rebalancing sale of Inv1 (at 50% gain tax)
+    # should reduce wealth; Inv2 itself paid $10 cleanly.
+    assert b2 == pytest.approx(90.0 + 50.0)
+
+
+def test_path_seeds_use_128_bit_entropy():
+    """Path seeds must not be truncated to 32-bit uint32."""
+    sim = RetirementMonteCarloSimulator(_base_config(seed=42))
+    seeds = sim._path_seeds(64)
+    assert len(set(seeds)) == 64
+    assert any(s > MAX_SEED for s in seeds)
+
+
+def test_wilson_ci_and_config_warnings():
+    """Wilson CI stays valid at boundary probabilities and warnings flag coarse tail targets."""
+    lo, hi = wilson_score_interval(1000, 1000)
+    assert 99.0 < lo < 100.0
+    assert hi == pytest.approx(100.0)
+
+    lo_mid, hi_mid = wilson_score_interval(970, 1000)
+    assert lo_mid < 97.0 < hi_mid
+
+    cfg = _base_config(
+        inv1_returns_volatility=0.02,
+        monthly_contribution=1000.0,
+        contribution_growth_rate_annual=0.02,
+        inflation_rate_mean=0.06,
+        target_probability=99.9,
+        num_simulations_search=600,
+    )
+    warnings = collect_config_warnings(cfg)
+    assert any("volatility" in w.lower() for w in warnings)
+    assert any("contribution growth" in w.lower() for w in warnings)
+    assert any("cannot resolve" in w.lower() for w in warnings)
+
 

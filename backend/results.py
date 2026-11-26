@@ -10,16 +10,18 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 from loguru import logger
 
-from config import Config
+from config import Config, collect_config_warnings
 from constants import MONTHS_PER_YEAR, SMALL_EPSILON
 from simulation import (
     median_first_year_withdrawal_rate,
     retirement_age,
+    stream_event_month_from_t0,
     stream_has_cashflow,
     stream_is_lump_sum,
     stream_marker_year_from_t0,
     stream_retirement_payment_window,
     trajectory_time_points,
+    wilson_score_interval,
 )
 
 
@@ -50,7 +52,7 @@ def traj_payload(
         )
     pct_dict: Dict[str, List[float]] = {}
     for col in traj_pct_df.columns:
-        pct_dict[f"p{int(col * 100)}"] = [
+        pct_dict[f"p{round(col * 100)}"] = [
             round(float(v), 2) for v in traj_pct_df[col]
         ]
     return {
@@ -86,16 +88,15 @@ def assemble_simulation_result(
     if summary_df.empty:
         raise ValueError(f"Simulation for '{config.Nickname}' yielded no results.")
 
-    success_prob = (
-        summary_df["Success"].astype(bool).mean() * 100.0
-        if "Success" in summary_df.columns
-        else (summary_df["Final Balance"] > SMALL_EPSILON).mean() * 100.0
-    )
     successful_mask = (
         summary_df["Success"].astype(bool)
         if "Success" in summary_df.columns
         else summary_df["Final Balance"] > SMALL_EPSILON
     )
+    n_paths = int(len(summary_df))
+    n_success = int(successful_mask.sum())
+    success_prob = (n_success / n_paths) * 100.0 if n_paths > 0 else 0.0
+    ci_low, ci_high = wilson_score_interval(n_success, n_paths)
     successful = summary_df.loc[successful_mask, "Final Balance"]
     median_final = float(successful.median()) if not successful.empty else 0.0
     median_start = float(summary_df["Start Balance"].median())
@@ -106,7 +107,7 @@ def assemble_simulation_result(
         [0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99]
     )
     balance_percentiles = {
-        f"p{int(k * 100)}": round(max(0.0, float(v)), 2)
+        f"p{round(k * 100)}": round(max(0.0, float(v)), 2)
         for k, v in pct_raw.items()
     }
 
@@ -121,12 +122,27 @@ def assemble_simulation_result(
     )
 
     retirement_year_index = required_w_months / MONTHS_PER_YEAR
+    total_horizon_years = retirement_year_index + config.retirement_years
     required_working_years = round(required_w_months / MONTHS_PER_YEAR, 1)
     ret_age = retirement_age(config.current_age, required_w_months)
+    warnings: List[str] = collect_config_warnings(config)
     reference_lines = [
         {"name": "Retirement Starts", "year": retirement_year_index}
     ]
     for stream in config.other_income_streams or []:
+        if (
+            stream_is_lump_sum(stream)
+            and stream_has_cashflow(stream)
+            and stream_event_month_from_t0(config.current_age, stream.start_at_age)
+            is None
+        ):
+            msg = (
+                f"Lump sum '{stream.name}' at age {stream.start_at_age:g} is in the past "
+                f"(current age {config.current_age:g}) and was ignored."
+            )
+            logger.warning(msg)
+            warnings.append(msg)
+            continue
         if (
             not stream_is_lump_sum(stream)
             and stream_has_cashflow(stream)
@@ -135,16 +151,27 @@ def assemble_simulation_result(
             )
             is None
         ):
-            logger.warning(
+            msg = (
                 f"Income stream '{stream.name}' pays nothing: its {stream.duration_years}-year "
                 f"term from age {stream.start_at_age:g} ends at age "
                 f"{stream.start_at_age + stream.duration_years:g}, before retirement at age "
                 f"{ret_age:.1f}."
             )
+            logger.warning(msg)
+            warnings.append(msg)
         start_yr = stream_marker_year_from_t0(
             config.current_age, required_w_months, stream
         )
         if start_yr is None:
+            continue
+        if start_yr > total_horizon_years + SMALL_EPSILON:
+            msg = (
+                f"Income stream '{stream.name}' starts at year {start_yr:.1f} "
+                f"(beyond the {total_horizon_years:.1f}-year simulation horizon) "
+                "and contributes no cashflow."
+            )
+            logger.warning(msg)
+            warnings.append(msg)
             continue
         reference_lines.append(
             {
@@ -164,12 +191,12 @@ def assemble_simulation_result(
                     series.append(None)
                 else:
                     series.append(round(float(v), 3))
-            wr_pct_dict[f"p{int(col * 100)}"] = series
+            wr_pct_dict[f"p{round(col * 100)}"] = series
         withdrawal_rate_data = {
             "years": wr_years,
             "percentiles": wr_pct_dict,
             "observation_counts": wr_observation_counts or [],
-            "total_paths": int(len(summary_df)),
+            "total_paths": n_paths,
         }
 
     search_curve_data = None
@@ -188,10 +215,10 @@ def assemble_simulation_result(
         # a first-retirement-year failure.
         retirement_failures = failed[failed > SMALL_EPSILON]
         ruin_histogram = {
-            "years_to_ruin": [round(float(v), 1) for v in retirement_failures],
+            "years_to_ruin": [round(float(v), 3) for v in retirement_failures],
             "failure_count": int(len(failed)),
             "pre_retirement_failures": int(len(failed) - len(retirement_failures)),
-            "total_paths": int(len(summary_df)),
+            "total_paths": n_paths,
         }
 
     result: Dict[str, Any] = {
@@ -202,6 +229,8 @@ def assemble_simulation_result(
             "working_period_is_estimate": bool(search_curve),
             "retirement_age": round(ret_age, 1),
             "success_probability": round(float(success_prob), 2),
+            "success_ci_low": round(ci_low, 2),
+            "success_ci_high": round(ci_high, 2),
             "target_probability": config.target_probability,
             "median_start_balance": round(median_start, 2),
             "median_final_balance_successful": round(median_final, 2),
@@ -220,9 +249,10 @@ def assemble_simulation_result(
             "start_balances": [
                 round(float(v), 2) for v in summary_df["Start Balance"]
             ],
-            "success_flags": [bool(v) for v in summary_df["Success"]],
+            "success_flags": [bool(v) for v in successful_mask],
         },
         "reference_lines": reference_lines,
+        "warnings": warnings,
     }
     if seed is not None:
         result["seed"] = int(seed)

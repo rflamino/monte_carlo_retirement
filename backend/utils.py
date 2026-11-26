@@ -1,14 +1,13 @@
-import datetime as _dt
-import hashlib
+import secrets
 import pandas as pd
 from loguru import logger
 from config import Config
-from constants import MONTHS_PER_YEAR
+from constants import MAX_SEED, MONTHS_PER_YEAR
 
 
 def _generate_seed_from_timestamp() -> int:
-    ts = _dt.datetime.now(_dt.timezone.utc).isoformat()
-    return int.from_bytes(hashlib.sha256(ts.encode()).digest()[:8], "big") % (2**32 - 1)
+    """Return a fresh OS-entropy seed within [0, MAX_SEED]."""
+    return secrets.randbelow(MAX_SEED + 1)
 
 
 def log_input_parameters(config: Config) -> None:
@@ -27,7 +26,7 @@ def log_input_parameters(config: Config) -> None:
                         if stream_model.inflation_indexed
                         else " (Nominal Fixed at Stream Start)"
                     )
-                    tax_str = f"Tax: {stream_model.tax_rate * 100:.0f}%"
+                    tax_str = f"Tax: {stream_model.tax_rate * 100:g}%"
                     if getattr(stream_model, "kind", "monthly") == "lump_sum":
                         if not stream_model.inflation_indexed:
                             inflation_idx_str = " (Fixed T=0 nominal)"

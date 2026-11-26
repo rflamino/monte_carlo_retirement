@@ -11,7 +11,21 @@ import {
   ReferenceLine,
   ResponsiveContainer,
 } from 'recharts'
-import { cssVar } from '../theme'
+import { getChartPalette } from '../theme'
+
+function formatMillionsTick(millions) {
+  if (Math.abs(millions) < 1e-6) return '$0'
+  if (Math.abs(millions) < 1) {
+    return `$${Math.round(millions * 1000)}k`
+  }
+  return Math.abs(millions) < 10
+    ? `$${millions.toFixed(1)}M`
+    : `$${millions.toFixed(0)}M`
+}
+
+function formatYearLabel(year) {
+  return `Year ${Number(Number(year).toFixed(2))}`
+}
 
 function buildChartData(trajectory) {
   const { years, percentiles, sample_paths } = trajectory
@@ -44,21 +58,21 @@ function buildChartData(trajectory) {
   })
 }
 
-function CustomTooltip({ active, payload }) {
+function CustomTooltip({ active, payload, palette }) {
   if (!active || !payload?.length) return null
   const d = payload[0]?.payload
   if (!d) return null
 
   return (
     <div className="chart-tooltip">
-      <p className="tooltip-title">Year {d.year}</p>
-      <p style={{ color: cssVar('--chart-p95', '#ef4444') }}>P95: ${d._p95?.toFixed(2)}M</p>
-      <p style={{ color: cssVar('--chart-p75', '#3b82f6') }}>P75: ${d._p75?.toFixed(2)}M</p>
-      <p style={{ color: cssVar('--chart-p50', '#1d4ed8'), fontWeight: 600 }}>
+      <p className="tooltip-title">{formatYearLabel(d.year)}</p>
+      <p style={{ color: palette.p95 }}>P95: ${d._p95?.toFixed(2)}M</p>
+      <p style={{ color: palette.p75 }}>P75: ${d._p75?.toFixed(2)}M</p>
+      <p style={{ color: palette.p50, fontWeight: 600 }}>
         Median: ${d._p50?.toFixed(2)}M
       </p>
-      <p style={{ color: cssVar('--chart-p75', '#3b82f6') }}>P25: ${d._p25?.toFixed(2)}M</p>
-      <p style={{ color: cssVar('--chart-p95', '#ef4444') }}>P5: ${d._p5?.toFixed(2)}M</p>
+      <p style={{ color: palette.p75 }}>P25: ${d._p25?.toFixed(2)}M</p>
+      <p style={{ color: palette.p95 }}>P5: ${d._p5?.toFixed(2)}M</p>
     </div>
   )
 }
@@ -129,13 +143,8 @@ export default function TrajectoryChart({
     ? active.sample_paths.map((_, i) => `s${i}`)
     : []
 
-  const grid = cssVar('--chart-grid', '#e2e8f0')
-  const tick = cssVar('--chart-tick', '#64748b')
-  const median = cssVar('--chart-median', '#2563eb')
-  const bandOuter = cssVar('--chart-band-outer', '#fca5a5')
-  const bandInner = cssVar('--chart-band-inner', '#93c5fd')
-  const sample = cssVar('--chart-sample', '#9ca3af')
-  const refDefault = cssVar('--chart-ref', '#0f172a')
+  const palette = getChartPalette(theme)
+  const { grid, tick, median, bandOuter, bandInner, sample, ref: refDefault } = palette
   const refColors = theme === 'dark' ? REF_LINE_COLORS_DARK : REF_LINE_COLORS_LIGHT
   const markers = prepareReferenceMarkers(referenceLines, maxYear, refColors, refDefault)
   const isReal = mode === 'real' && trajectoryReal
@@ -208,10 +217,10 @@ export default function TrajectoryChart({
             tick={{ fontSize: 11, fill: tick }}
           />
           <YAxis
-            tickFormatter={(v) => `$${v.toFixed(0)}M`}
+            tickFormatter={formatMillionsTick}
             tick={{ fontSize: 11, fill: tick }}
             label={{
-              value: isReal ? 'Real balance ($M today)' : 'Balance ($M)',
+              value: isReal ? 'Real balance (today’s $)' : 'Balance ($)',
               angle: -90,
               position: 'insideLeft',
               offset: 0,
@@ -219,7 +228,7 @@ export default function TrajectoryChart({
               fill: tick,
             }}
           />
-          <Tooltip content={<CustomTooltip />} />
+          <Tooltip content={<CustomTooltip palette={palette} />} />
 
           <Area
             stackId="bands"
